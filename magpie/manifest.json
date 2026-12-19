@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "toolpkg_id": "io.github.xinchenok.magpie",
+  "version": "1.0.0",
+  "api_version": "2.0.1",
+  "main": "main.js",
+  "display_name": {"zh":"Magpie 模型网关","en":"Magpie Gateway"},
+  "description": {"zh":"通过已运行的 Magpie 服务发现模型、选择路由组并进行多轮文本对话。非官方插件。","en":"Connect to a running Magpie gateway for model discovery, routing groups and text chat. Unofficial."},
+  "enabled_by_default": false,
+  "subpackages": [],
+  "resources": []
+}
