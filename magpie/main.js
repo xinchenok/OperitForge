@@ -226,7 +226,7 @@ async function command({eventPayload:{args=[]}}) {
 // 管理链接只在当前会话中使用，不写入供应商配置。
 function consoleLink(text) {
   const normalized=String(text).replace(/\x1b\[[0-9;]*m/g,"").replace(/\r?\n(?=[a-zA-Z0-9_.~-]+(?:\r?\n|$))/g,"");
-  const hit=normalized.match(/http:\/\/127\.0\.0\.1:3430\/[?#]k=[a-zA-Z0-9_.~-]{16,}/);
+  const hit=normalized.match(/http:\/\/127\.0\.0\.1:\d{1,5}\/[?#]k=[a-zA-Z0-9_.~-]{16,}/);
   return hit ? hit[0] : "";
 }
 
@@ -253,8 +253,8 @@ function mobileInstaller(kind) {
     'f=$(mktemp "$d/.download.XXXXXX") || exit 42',
     "trap 'rm -f -- \"$f\"' EXIT",
     'url='+url,
-    'if command -v curl >/dev/null; then curl -fLsS --connect-timeout 15 --max-time 300 -o "$f" "$url" || exit 45',
-    'elif command -v wget >/dev/null; then wget -q -T 60 -O "$f" "$url" || exit 45',
+    'if command -v curl >/dev/null; then curl -fLsS --connect-timeout 15 --retry 2 --max-time 180 -o "$f" "$url" || exit 45',
+    'elif command -v wget >/dev/null; then wget -T 60 -t 2 -O "$f" "$url" || exit 45',
     'else exit 44; fi',
     'valid "$f" || exit 46',
     'chmod 700 "$f" && mv -f "$f" "$d/magpie" || exit 42',
@@ -262,25 +262,57 @@ function mobileInstaller(kind) {
   ].join("\n");
 }
 
+function safeDiagnostic(raw) {
+  return String(raw || "").replace(/\x1b\[[0-9;]*[a-zA-Z]/g,"")
+    .split(/\r?\n/).filter(s=>s.trim() && !/https?:|[?#]k=|token|secret|password|authorization|api.?key|magpie_web_key|cookie/i.test(s))
+    .map(s=>s.replace(/[a-zA-Z0-9_.~-]{24,}/g,"[已隐藏]")).slice(-6).join("\n").trim().slice(-450);
+}
+function failure(stage,r,kind) {
+  const code=Number(r.exitCode);
+  const errors={41:"仅支持 ARM64 安卓手机。",42:"检查终端主目录权限、mktemp 和剩余空间。",
+    43:"终端缺少 sha256sum，请安装 coreutils。",44:"终端缺少 curl 或 wget。",
+    45:"GitHub 下载失败，请检查网络后重试。",46:"SHA-256 校验失败，未安装。",
+    126:"文件不可执行，请检查终端的执行权限或换用 Termux。",
+    127:"未找到可执行文件或运行环境不匹配。",137:"进程被系统终止，请检查可用内存和后台限制。"};
+  const detail=safeDiagnostic(r.output);
+  return new Error(stage+" · "+kind+" · 退出码 "+code+"\n"+(errors[code]||"请查看终端的运行记录。")+(detail?"\n"+detail:""));
+}
+
+async function runningSession(host,name,info) {
+  try {
+    const raw=await host.SoftwareSettings.exec(["terminal","sessions"]);
+    const list=typeof raw==="string"?JSON.parse(raw):raw;
+    return list.find(s=>s.commandRunning && (!info || !s.terminal || s.terminal===info.terminal) &&
+      (s.sessionName===name || s.sessionName.startsWith(name+"_profile_")));
+  } catch (_) {return undefined;}
+}
+
 async function installAndroid(notify) {
   const t=Tools.System.terminal;
   const info=await t.info();
   if (String(info.platform).toLowerCase()!=="android") throw new Error("请在安卓手机本机运行安装。");
-  const command=mobileInstaller(info.terminal);
-  notify("正在下载 Magpie 官方版并校验文件，请保持页面打开…");
-  let r=await t.run({sessionName:"Magpie Android Install",command,waitMs:3000});
-  for(let i=0;r.timedOut && i<65;i++) {
-    notify("正在安装，请保持页面打开 · "+(3+i*5)+" 秒");
-    r=await t.wait(r.sessionId,5000);
+  const sessionName="Operit Magpie Web";
+  const old=await runningSession(Tools,sessionName,info);
+  const command=mobileInstaller(info.terminal)+' && echo MAGPIE_READY && exec "$HOME/.local/share/operit-magpie/bin/magpie" web --addr 127.0.0.1:0 --no-open';
+  notify("正在检查本机组件…");
+  let r=old?{sessionId:old.sessionId,timedOut:true}:await t.run({sessionName,command,waitMs:1800,
+    ...(info.defaultProfileId?{profileId:info.defaultProfileId}:{})});
+  const sid=r.sessionId;
+  let ready=false;
+  for (let n=0;n<120;n++) {
+    let screen={};
+    if (r.timedOut) {
+      try {screen=await t.screen(sid);} catch (_) { /* 已结束时读取最终回执。 */ }
+    }
+    const output=[r.output,screen.content].filter(Boolean).join("\n");
+    ready=ready || output.includes("MAGPIE_READY");
+    if (!r.timedOut) throw failure(ready?"启动失败":"安装失败",{...r,output},info.terminal);
+    const link=consoleLink(r.output) || consoleLink(screen.content);
+    if(link && screen.commandRunning!==false) return link;
+    notify(ready?"已校验，正在启动本机管理页…":"正在下载或校验 Magpie · "+(n*5+2)+" 秒");
+    r=await t.wait(sid,ready?900:5000);
   }
-  if(r.timedOut) throw new Error("下载仍在进行，请查看 Magpie Android Install 终端。");
-  const errors={41:"仅支持 ARM64 安卓手机。",42:"写入失败，请检查终端主目录权限和剩余空间。",
-    43:"请先在终端安装 coreutils。",44:"请先在终端安装 curl 或 wget。",
-    45:"下载失败，请检查网络能否访问 GitHub Releases，再点击安装重试。",
-    46:"下载文件的 SHA-256 不匹配，未安装，请重试。"};
-  if(r.exitCode!==0) throw new Error(errors[r.exitCode] || "安装失败，请查看 Magpie Android Install 终端。");
-  notify("校验通过，正在打开本机管理页…");
-  return launch(local,true);
+  throw new Error("等待超时，请查看 Operit Magpie Web 终端。再次点击可重连。");
 }
 
 async function executable(terminal) {
@@ -293,12 +325,7 @@ async function launch(device,web) {
   const host=device.node?Tools.device(device.node):Tools;
   const terminal=host.System.terminal;
   const name=web?"Operit Magpie Web":"Operit Magpie Gateway";
-  let session;
-  try {
-    const raw=await host.SoftwareSettings.exec(["terminal","sessions"]);
-    const sessions=typeof raw==="string"?JSON.parse(raw):raw;
-    session=sessions.find(s=>s.commandRunning && (s.sessionName===name || s.sessionName.startsWith(name+"_profile_")));
-  } catch (_) { /* 部分设备仅开放终端工具。 */ }
+  let session=await runningSession(host,name);
   if (!session) session=await terminal.create(name);
   const sid=session.sessionId;
   let screen=await terminal.screen(sid);
@@ -307,7 +334,7 @@ async function launch(device,web) {
     const exe=await executable(terminal);
     receipt=await terminal.exec(sid,exe+(web?" web --addr 127.0.0.1:3430 --no-open":" serve"),2400);
     if (!receipt.timedOut && receipt.exitCode!==0)
-      throw new Error("启动失败。请确认该设备已安装 Magpie，且 Operit 终端可执行 magpie。");
+      throw failure("启动失败",receipt,session.terminal || "终端");
   }
   if (!web) return "";
   for (let n=0;n<25;n++) {
@@ -348,7 +375,7 @@ function control(ctx) {
     setBusy(true);
     setStatus(message);
     try { await fn(); }
-    catch(e) { setStatus(String(e.message || e).slice(0,260)); }
+    catch(e) { setStatus(String(e.message || e).slice(0,600)); }
     finally {lock.current=false;setBusy(false);}
   }
   async function refresh(device) {
@@ -367,14 +394,14 @@ function control(ctx) {
       try {
         const info=await Tools.System.terminal.info();
         if (String(info.platform).toLowerCase()==="android") setMobile(info.terminal || "unknown");
-      } catch (_) { setMobile("unknown"); }
+      } catch (_) { setMobile(""); }
       try { list=await devices(); } catch(e) {warning=" · 暂时无法读取空间设备";}
       const extras=(await profiles()).filter(p=>p.endpoint && !target(p.endpoint) && p.endpoint!==endpoint);
       list.push(...extras.map(p=>({id:p.id,url:p.endpoint,name:p.name,online:true,node:""})));
       setAll(list);
       const next=list.find(d=>d.url===active.url)||local;
       try {await refresh(next);}
-      catch(e) {setStatus((next.node?"请检查远端网关和空间执行权限。":"请启动 Magpie 或检查网关密钥。")+warning);}
+      catch(e) {setStatus((next.node?"请检查远端网关和空间执行权限。":"尚未连接，请先打开 Magpie。")+warning);}
     });
   }
   if (web) return UI.Column({fillMaxSize:true,spacing:6},[
@@ -396,13 +423,13 @@ function control(ctx) {
       ...(mobile && !active.node && !active.id?[
         UI.Text({text:["termux","proot","chroot"].includes(mobile)?
           "安卓 ARM64 · "+mobile+" · 首次安装从 GitHub 下载约 100 MB，校验后启动本机服务。":androidHint,style:"bodySmall"}),
-        UI.Button({text:"安卓安装并打开 Magpie",enabled:!busy,
+        UI.Button({text:"安装或打开 Magpie",enabled:!busy,
           onClick:()=>task("正在检查终端…",async()=>{setWeb(await installAndroid(setStatus));setStatus("已安装。配置供应商后请刷新模型。");})})
       ]:[]),
       UI.FlowRow({spacing:8},[
-        ...(!active.node && !active.id?[UI.Button({text:"打开 Magpie 控制台",enabled:!busy,
+        ...(!mobile && !active.node && !active.id?[UI.Button({text:"打开 Magpie 控制台",enabled:!busy,
           onClick:()=>task("正在打开管理页面…",async()=>{setWeb(await launch(active,true));setStatus("返回后可刷新模型列表。");})})]:[]),
-        ...(!active.id?[UI.FilledTonalButton({text:active.node?"启动远端网关":"启动网关",enabled:!busy && active.online,
+        ...(!active.id && (!mobile || active.node)?[UI.FilledTonalButton({text:active.node?"启动远端网关":"启动网关",enabled:!busy && active.online,
           onClick:()=>task("正在启动 Magpie…",async()=>{await launch(active,false);await refresh(active);})})]:[]),
         UI.TextButton({text:"刷新设备和模型",enabled:!busy,onClick:load}),
         ...(!active.id?["路由组详情","查看额度"].map((label,i)=>UI.TextButton({text:label,enabled:!busy && active.online,

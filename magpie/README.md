@@ -5,15 +5,15 @@
 ## 安卓手机独立使用
 
 1. 在 Operit2 中安装并启用插件。手机需为 ARM64，默认终端选可用的 Linux（PRoot 或 chroot）或已连接的 Termux。普通 Android 系统 Shell 不支持安装。
-2. 打开 **Magpie 控制台 → 本机 → 安卓安装并打开 Magpie**。首次下载约 100 MB，需要终端能访问 GitHub Releases，并有 curl 或 wget、sha256sum 和 mktemp。请保持页面打开。
+2. 打开 **Magpie 控制台 → 本机 → 安装或打开 Magpie**。首次下载约 100 MB，需要终端能访问 GitHub Releases，并有 curl 或 wget、sha256sum 和 mktemp。请保持页面打开。
 3. 插件会按终端类型下载 Magpie 官方 v0.1.6826 的 Android 或 Linux ARM64 程序，核验 SHA-256 后安装到当前终端的 `~/.local/share/operit-magpie/bin`，启动本机 Web 服务。安装按钮不会修改系统 PATH。
-4. 在管理页配置上游供应商或登录已有账号。返回插件，点 **刷新设备和模型 → 设为聊天模型**。无需电脑。手机系统终止后台服务后，可点 **打开 Magpie 控制台** 重启。切换默认终端后需在新环境中重新安装。
+4. 在管理页配置上游供应商或登录已有账号。返回插件，点 **刷新设备和模型 → 设为聊天模型**。无需电脑。手机系统终止后台服务后，可点 **安装或打开 Magpie** 重启，已校验的文件无需重复下载。切换默认终端后需在新环境中重新安装。
 
 测试范围包括官方安装文件校验、模拟终端和 Windows Core。尚未在安卓真机上验证安装与 WebView。
 
-## 快速开始
+## 桌面端快速开始
 
-1. 从 [GitHub 发布页](https://github.com/xinchenok/OperitForge/releases/tag/package-io-github-xinchenok-magpie-v1.2.0) 下载 .toolpkg，在 Operit2 导入并启用。从旧版升级可直接导入，保留现有供应商。
+1. 从 [GitHub 发布页](https://github.com/xinchenok/OperitForge/releases/tag/package-io-github-xinchenok-magpie-v1.2.1) 下载 .toolpkg，在 Operit2 导入并启用。从旧版升级可直接导入，保留现有供应商。
 2. 打开 **Magpie 控制台**。已有网关会自动读取模型。首次使用可点 **打开 Magpie 控制台** 启动本机 Magpie Web 并进入管理页，配置上游供应商。已有配置只需点 **启动网关**。这两个按钮要求 Operit 终端可以运行 magpie 命令。
 3. 返回面板点 **刷新设备和模型**。选用模型会自动创建或复用对应设备的 Operit 供应商，并切换全局聊天模型。也可在原生模型设置中继续添加模型。
 4. 点击 **路由组详情** 或 **查看额度** 可读取所选设备的 Magpie 信息。退出页面后服务继续运行，可从 Operit 终端关闭对应的 Operit Magpie Web 或 Gateway 会话。
@@ -22,7 +22,7 @@
 
 在 Operit Link 配对两台设备并加入同一空间，确保双方具有 runtime.execute 权限。在手机插件面板点电脑名称，必要时点 **启动远端网关**。模型查询和对话通过 Tools.device 在电脑本机执行，无需向局域网开放网关端口。设备离线不会自动切换到其他设备。完整 Web 管理页面使用本机回环地址，需在网关所在设备打开。
 
-默认网关使用 127.0.0.1 的 3425 端口，Web 管理页使用 3430。使用非默认端口、独立服务器或自定义密钥时，在 Operit 原生模型设置中配置 Magpie 供应商，面板会读取已有配置。不要填入上游供应商密钥。远程直连建议使用 HTTPS 和专用网关密钥。
+默认网关使用 127.0.0.1 的 3425 端口，安卓 Web 管理页自动选择空闲端口，桌面默认 3430。使用非默认端口、独立服务器或自定义密钥时，在 Operit 原生模型设置中配置 Magpie 供应商，面板会读取已有配置。不要填入上游供应商密钥。远程直连建议使用 HTTPS 和专用网关密钥。
 
 ## 聊天快捷命令
 
