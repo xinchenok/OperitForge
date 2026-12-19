@@ -3,7 +3,10 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const plugin = require("./main.js");
 let provider;
-global.ToolPkg = {registerAiProvider(definition) { provider = definition; }};
+const entries=[];
+global.ToolPkg = {registerAiProvider(definition) { provider = definition; },
+  registerUiRoute(r){assert.equal(r.screen,plugin.control)},registerNavigationEntry(n){entries.push(n.surface)},
+  registerCoreCommand(c){assert.equal(c.function,plugin.command)}};
 assert.equal(plugin.registerToolPkg(), true);
 const event = {eventPayload:{config:{modelId:"group/work"}, chatHistory:[
   {kind:"SYSTEM",content:"简洁回答"}, {kind:"USER",content:"你好"},
@@ -53,4 +56,48 @@ test("拒绝无效地址和空响应",async()=>{
   event.eventPayload.config.apiEndpoint="http://localhost:3425";
   mock(async()=>({statusCode:200,content:'{"choices":[]}'}));
   await assert.rejects(call("sendMessage"),/文本/);
+});
+
+test("空间请求在目标节点执行，离线时不回退至本机",async()=>{
+  let localCalls=0;
+  global.Tools={Net:{http(){localCalls++}},device(node){
+    assert.equal(node,"core-office");
+    return {Net:{http:async o=>{
+      assert.equal(o.url,"http://127.0.0.1:3425/v1/models");
+      return {statusCode:200,content:'{"data":[{"id":"group/work"}]}'};
+    }}};
+  }};
+  const e={eventPayload:{config:{apiEndpoint:"http://127.0.0.1:3425/operit-device/core-office/v1"}}};
+  assert.equal((await plugin.listModels(e)).models[0].id,"group/work");
+  Tools.device=()=>{throw new Error("offline")};
+  await assert.rejects(plugin.listModels(e),/空间设备/);
+  assert.equal(localCalls,0);
+});
+test("控制面板发现设备，创建供应商，切换模型，复用管理终端",async()=>{
+  assert.deepEqual(entries,["toolbox","main_sidebar_plugins"]);
+  const calls=[],state={},refs={};
+  const ctx={useState(k,v){if(!(k in state))state[k]=v;return [state[k],x=>state[k]=x]},
+    useRef(k,v){return refs[k]||={current:v}},
+    UI:new Proxy({},{get(_,kind){return (props,children=[])=>({kind,props,children})}})};
+  function nodes(n){return [n,...n.children.flatMap(nodes)]}
+  function button(label){return nodes(plugin.control(ctx)).find(n=>n.props.text===label).props.onClick}
+  const net={http:async()=>({statusCode:200,content:'{"data":[{"id":"group/work"}]}'})};
+  global.Tools={Net:net,device:()=>({Net:net}),SoftwareSettings:{async exec(args){
+    calls.push(args);
+    if(args[0]==="link")return JSON.stringify({currentDeviceId:"a",devices:[{deviceId:"a"},{deviceId:"b",deviceName:"书房电脑",online:true}]});
+    if(args[0]==="terminal")return JSON.stringify([{sessionName:"Operit Magpie Web_profile_builtin_0",sessionId:"test",commandRunning:true}]);
+    if(args[1]==="provider-list")return "Providers: 0";
+    if(args[1]==="provider-create")return "Created provider mock-provider";
+    return "ok";
+  }},System:{terminal:{screen:async()=>({commandRunning:true,content:"http://127.0.0.1:3430/?k=12345678901234567890\n  the link carries a key"})}}};
+  await plugin.control(ctx).props.onLoad();
+  await button("书房电脑")();
+  await button("设为聊天模型")();
+  assert.deepEqual(calls.at(-1),["model","use","mock-provider","group/work"]);
+  assert.equal(calls.find(a=>a[1]==="provider-create")[4],"http://127.0.0.1:3425/operit-device/b/v1");
+  await button("本机")();
+  await button("打开 Magpie 控制台")();
+  assert.equal(nodes(plugin.control(ctx)).find(n=>n.kind==="WebView").props.url,"http://127.0.0.1:3430/?k=12345678901234567890");
+  button("返回模型与设备")();
+  assert.equal(state.web,"");
 });

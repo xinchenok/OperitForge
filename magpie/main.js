@@ -1,5 +1,15 @@
 "use strict";
 const endpoint = "http://127.0.0.1:3425/v1";
+const typeId = "toolpkg:io.github.xinchenok.magpie:magpie";
+const route = "toolpkg:io.github.xinchenok.magpie:ui:control";
+const nodePrefix = "http://127.0.0.1:3425/operit-device/";
+
+function target(apiEndpoint) {
+  if (!(apiEndpoint || "").startsWith(nodePrefix)) return "";
+  const id = apiEndpoint.slice(nodePrefix.length).replace(/\/v1\/?$/, "");
+  if (!/^[a-zA-Z0-9_.:-]+$/.test(id)) throw new Error("设备标识无效，请重新选择空间设备。");
+  return id;
+}
 
 function base(config) {
   let url = (config.apiEndpoint || endpoint).trim().replace(/\/+$/, "");
@@ -10,7 +20,8 @@ function base(config) {
 }
 
 async function request(config, path, data) {
-  const url = base(config) + path;
+  const node = target(config.apiEndpoint);
+  const url = (node ? endpoint : base(config)) + path;
   const headers = {Accept:"application/json", Authorization:"Bearer " + ((config.apiKey || "").trim() || "magpie")};
   const options = {url, headers, method:data ? "POST" : "GET", follow_redirects:false, responseType:"text"};
   if (data) {
@@ -19,8 +30,10 @@ async function request(config, path, data) {
   }
   let response;
   try {
-    response = await Tools.Net.http(options);
-  } catch (_) {
+    const host = node ? Tools.device(node, {timeoutMs:data ? 180000 : 15000}) : Tools;
+    response = await host.Net.http(options);
+  } catch (error) {
+    if (node) throw new Error("空间设备请求失败，请检查设备在线状态、执行权限及远端 Magpie。");
     throw new Error("无法连接 Magpie。请检查服务、端口和运行 Operit Core 的设备能否访问该地址。");
   }
   const status = Number(response.statusCode);
@@ -111,6 +124,8 @@ exports.listModels = listModels;
 exports.testConnection = testConnection;
 exports.sendMessage = sendMessage;
 exports.calculateInputTokens = calculateInputTokens;
+exports.control = control;
+exports.command = command;
 exports.registerToolPkg = function registerToolPkg() {
   ToolPkg.registerAiProvider({
     id:"magpie", displayName:"Magpie", category:"relay", defaultEndpoint:endpoint,
@@ -119,5 +134,232 @@ exports.registerToolPkg = function registerToolPkg() {
     listModels:{function:listModels}, testConnection:{function:testConnection},
     sendMessage:{function:sendMessage}, calculateInputTokens:{function:calculateInputTokens}
   });
+  const title = {zh:"Magpie 控制台", en:"Magpie Console"};
+  ToolPkg.registerUiRoute({id:"control", route, runtime:"compose_dsl", screen:control, title});
+  for (const surface of ["toolbox","main_sidebar_plugins"]) {
+    ToolPkg.registerNavigationEntry({id:"magpie_"+surface,route,surface,title,icon:"SettingsInputAntenna"});
+  }
+  ToolPkg.registerCoreCommand({id:"magpie", name:"magpie", title,
+    description:{zh:"列出空间设备、网关模型或切换聊天模型",en:"List devices and select Magpie models"},
+    usage:"/magpie [devices | list | use <model>] [device-id]", function:command});
   return true;
 };
+
+async function core(...args) {
+  const raw = await Tools.SoftwareSettings.exec(args);
+  if (typeof raw !== "string") return raw;
+  try { return JSON.parse(raw); } catch (_) { return raw.trim(); }
+}
+
+const local = {node:"",name:"本机",url:endpoint,online:true};
+async function devices() {
+  const graph = await core("link","space","topology");
+  if (!graph || !Array.isArray(graph.devices)) throw new Error("无法读取空间设备，请检查 Operit Link。");
+  return [local, ...graph.devices.filter(d=>d.deviceId && d.deviceId !== graph.currentDeviceId)
+    .map(d=>({node:d.deviceId,name:d.deviceName || d.deviceId,
+      online:d.online !== false,url:nodePrefix+d.deviceId+"/v1"}))];
+}
+
+async function profiles() {
+  const r = await core("model","provider-list");
+  if (Array.isArray(r.providers)) return r.providers.filter(p=>p.providerTypeId===typeId);
+  if (typeof r!=="string" || !/Providers:| \| /.test(r)) throw new Error("无法读取 Operit 供应商列表。");
+  return r.split(/\r?\n/).filter(line=>line.includes(" | "+typeId+" | ")).map(line=>{
+    const cols=line.slice(2).split(" | ");
+    return {id:cols[0],name:cols[1],endpoint:cols[cols.length-1].trim()};
+  });
+}
+
+async function findProfile(device) {
+  return (await profiles()).find(p=>p.id===device.id || (!device.id && (p.endpoint || endpoint).replace(/\/+$/,"")===device.url));
+}
+
+async function inventory(device) {
+  const p=await findProfile(device);
+  if (!p) return (await listModels({eventPayload:{config:{apiEndpoint:device.url}}})).models.map(m=>m.id);
+  const r=await core("model","provider-model-available-list",p.id,"fetched");
+  if (Array.isArray(r)) return r.map(m=>m.modelId || m.id).filter(Boolean);
+  if (typeof r!=="string" || !/Available provider models| \| source: /.test(r))
+    throw new Error("模型列表不可用，请检查网关连接与密钥。");
+  return r.split(/\r?\n/).filter(x=>x.startsWith("- ") && x.includes(" | source: ")).map(x=>x.slice(2).split(" | source: ")[0]);
+}
+
+async function choose(device,model) {
+  let p=await findProfile(device);
+  if (!p) {
+    const result=await core("model","provider-create","Magpie · "+device.name,typeId,device.url,"--auth-method","key");
+    const id=result.providerId || (String(result).match(/Created provider (\S+)/)||[])[1];
+    if (!id) throw new Error("创建供应商失败，请检查 Operit 模型设置。");
+    p={id,models:[],apiKeyLength:0};
+  }
+  if (!device.id && p.apiKeyLength===undefined) {
+    const info=await core("model","provider-show",p.id);
+    p.apiKeyLength=typeof info==="string" ? Number((info.match(/API key length: (\d+)/)||[])[1]) : info.apiKeyLength;
+    if (typeof info==="string") p.models=info.split(/\r?\n/).filter(s=>s.startsWith("- ")).map(s=>({id:s.slice(2)}));
+  }
+  if (!device.id && p.apiKeyLength===0) await core("model","provider-set-key",p.id,"magpie");
+  if (!Array.isArray(p.models)) {
+    const info=await core("model","provider-show",p.id);
+    p.models=typeof info==="string" ? info.split(/\r?\n/).filter(s=>s.startsWith("- ")).map(s=>({id:s.slice(2)})) : info.models;
+  }
+  if (!(p.models||[]).some(m=>m.id===model)) await core("model","provider-model-add",p.id,model);
+  await core("model","use",p.id,model);
+  return "已将聊天模型切换为 "+device.name+" · "+model;
+}
+
+async function command({eventPayload:{args=[]}}) {
+  const [op="list",arg,node]=args;
+  if (op==="devices") {
+    const list=await devices();
+    return {stdout:list.map(d=>d.name+" · "+(d.node||"local")+" · "+(d.online?"在线":"离线")).join("\n")+"\n",json:list};
+  }
+  const id=op==="use"?node:arg;
+  const device=!id || id==="local"?local:(await devices()).find(d=>d.node===id);
+  if (!device || !device.online) throw new Error("设备离线或不在当前空间。");
+  if (op!=="list" && op!=="use") throw new Error("用法：/magpie devices、/magpie list 或 /magpie use 模型ID [设备ID]");
+  const ids=await inventory(device);
+  if (op==="list") return {stdout:device.name+" · "+ids.length+" 个模型和路由组\n"+ids.join("\n")+"\n",json:ids};
+  if (!ids.includes(arg)) throw new Error("该设备没有此模型，请先使用 /magpie list 查询。");
+  return {stdout:(await choose(device,arg))+"\n",json:{model:arg,device:device.node||"local"}};
+}
+
+// 管理链接只在当前会话中使用，不写入供应商配置。
+function consoleLink(text) {
+  const normalized=String(text).replace(/\x1b\[[0-9;]*m/g,"").replace(/\r?\n(?=[a-zA-Z0-9_.~-]+(?:\r?\n|$))/g,"");
+  const hit=normalized.match(/http:\/\/127\.0\.0\.1:3430\/[?#]k=[a-zA-Z0-9_.~-]{16,}/);
+  return hit ? hit[0] : "";
+}
+
+async function launch(device,web) {
+  if (device.id || (web && device.node)) throw new Error("管理页面仅可在网关本机启动。");
+  const host=device.node?Tools.device(device.node):Tools;
+  const terminal=host.System.terminal;
+  const name=web?"Operit Magpie Web":"Operit Magpie Gateway";
+  let session;
+  try {
+    const raw=await host.SoftwareSettings.exec(["terminal","sessions"]);
+    const sessions=typeof raw==="string"?JSON.parse(raw):raw;
+    session=sessions.find(s=>s.commandRunning && (s.sessionName===name || s.sessionName.startsWith(name+"_profile_")));
+  } catch (_) { /* 部分设备仅开放终端工具。 */ }
+  if (!session) session=await terminal.create(name);
+  const sid=session.sessionId;
+  let screen=await terminal.screen(sid);
+  let receipt;
+  if (!screen.commandRunning) {
+    receipt=await terminal.exec(sid,web?"magpie web --addr 127.0.0.1:3430 --no-open":"magpie serve",2400);
+    if (!receipt.timedOut && receipt.exitCode!==0)
+      throw new Error("启动失败。请确认该设备已安装 Magpie，且 Operit 终端可执行 magpie。");
+  }
+  if (!web) return "";
+  for (let n=0;n<6;n++) {
+    screen=await terminal.screen(sid);
+    const url=consoleLink(screen.content) || consoleLink(receipt && receipt.output);
+    if (url) return url;
+    if (!screen.commandRunning) break;
+    await new Promise(resolve=>setTimeout(resolve,350));
+  }
+  throw new Error("未取得管理链接，请检查 Magpie Web 终端或 3430 端口是否被占用。");
+}
+
+async function inspectGateway(device,action) {
+  const host=device.node?Tools.device(device.node):Tools;
+  const receipt=await host.System.terminal.hiddenExec(action==="quota"?"magpie quota":"magpie groups",
+    {executorKey:"magpie-inspect",timeoutMs:20000});
+  if (receipt.timedOut || receipt.exitCode!==0) throw new Error("未能读取网关信息，请检查目标设备的终端与 Magpie 安装。");
+  return receipt.output.replace(/\x1b\[[0-9;]*m/g,"").trim() || "暂无数据";
+}
+
+function control(ctx) {
+  const {UI}=ctx;
+  const [all,setAll]=ctx.useState("devices",[local]);
+  const [active,setActive]=ctx.useState("active",local);
+  const [models,setModels]=ctx.useState("models",[]);
+  const [filter,setFilter]=ctx.useState("filter","");
+  const [status,setStatus]=ctx.useState("status","正在连接本机 Magpie…");
+  const [busy,setBusy]=ctx.useState("busy",false);
+  const [selected,setSelected]=ctx.useState("selected","");
+  const [web,setWeb]=ctx.useState("web","");
+  const [detail,setDetail]=ctx.useState("detail","");
+  const lock=ctx.useRef("lock",false);
+  async function task(message,fn) {
+    if (lock.current) return;
+    lock.current=true;
+    setBusy(true);
+    setStatus(message);
+    try { await fn(); }
+    catch(e) { setStatus(String(e.message || e).slice(0,260)); }
+    finally {lock.current=false;setBusy(false);}
+  }
+  async function refresh(device) {
+    setActive(device);
+    setDetail("");
+    setModels([]);
+    setFilter("");
+    if (!device.online) {setStatus("设备离线，请在空间中重新连接。");return;}
+    const ids=await inventory(device);
+    setModels(ids);
+    setStatus(ids.length ? "网关已连接 · "+ids.length+" 个模型和路由组" : "尚无模型。请打开控制台添加供应商。");
+  }
+  async function load() {
+    await task("正在查找空间设备…",async()=>{
+      let list=[local],warning="";
+      try { list=await devices(); } catch(e) {warning=" · 暂时无法读取空间设备";}
+      const extras=(await profiles()).filter(p=>p.endpoint && !target(p.endpoint) && p.endpoint!==endpoint);
+      list.push(...extras.map(p=>({id:p.id,url:p.endpoint,name:p.name,online:true,node:""})));
+      setAll(list);
+      const next=list.find(d=>d.url===active.url)||local;
+      try {await refresh(next);}
+      catch(e) {setStatus((next.node?"请检查远端网关和空间执行权限。":"请启动 Magpie 或检查网关密钥。")+warning);}
+    });
+  }
+  if (web) return UI.Column({fillMaxSize:true,spacing:6},[
+    UI.TextButton({text:"返回模型与设备",onClick:()=>{setWeb("");}}),
+    UI.WebView({key:"magpie-console",weight:1,fillMaxWidth:true,url:web,javaScriptEnabled:true,
+      domStorageEnabled:true,allowFileAccess:false,allowContentAccess:false})
+  ]);
+  const children=[
+    UI.Text({text:"Magpie",style:"headlineMedium"}),
+    UI.Text({text:"选择网关设备",style:"titleMedium"}),
+    UI.FlowRow({spacing:8},all.map(d=>UI.FilledTonalButton({
+      key:d.id||d.url,enabled:!busy && d.online,
+      text:(d.url===active.url?"✓  ":"")+d.name+(d.online?"":" · 离线"),
+      onClick:()=>task("正在连接 "+d.name+"…",()=>refresh(d))
+    }))),
+    UI.Card({fillMaxWidth:true},[UI.Column({padding:16,spacing:10},[
+      UI.Text({text:active.name,style:"titleLarge"}),
+      UI.Text({text:status,style:"bodyMedium"}),
+      UI.FlowRow({spacing:8},[
+        ...(!active.node && !active.id?[UI.Button({text:"打开 Magpie 控制台",enabled:!busy,
+          onClick:()=>task("正在打开管理页面…",async()=>{setWeb(await launch(active,true));setStatus("返回后可刷新模型列表。");})})]:[]),
+        ...(!active.id?[UI.FilledTonalButton({text:active.node?"启动远端网关":"启动网关",enabled:!busy && active.online,
+          onClick:()=>task("正在启动 Magpie…",async()=>{await launch(active,false);await refresh(active);})})]:[]),
+        UI.TextButton({text:"刷新设备和模型",enabled:!busy,onClick:load}),
+        ...(!active.id?["路由组详情","查看额度"].map((label,i)=>UI.TextButton({text:label,enabled:!busy && active.online,
+          onClick:()=>task("正在读取"+label+"…",async()=>{
+            setDetail(await inspectGateway(active,i?"quota":"groups"));setStatus(active.name+" · "+label);
+          })})):[])
+      ]),
+      UI.Text({text:active.node?"请求通过 Operit 空间发送给所选设备。管理页面需在该设备打开。":
+        active.id?"沿用 Operit 中已配置的网关和密钥。":"默认连接本机，需已安装 Magpie。启动操作会在 Operit 终端运行服务。",style:"bodySmall"})
+    ])]),
+    ...(detail?[UI.Text({text:detail,style:"bodyMedium"}),UI.TextButton({text:"收起详情",onClick:()=>setDetail("")})]:[]),
+    UI.Text({text:"聊天模型",style:"titleMedium"}),
+    UI.TextField({value:filter,label:"搜索模型或路由组",singleLine:true,fillMaxWidth:true,onValueChange:setFilter})
+  ];
+  const visible=models.filter(id=>id.toLowerCase().includes(filter.trim().toLowerCase()));
+  if (!visible.length && models.length) children.push(UI.Text({text:"没有匹配的模型。"}));
+  for (const id of visible) {
+    const chosen=selected===active.url+"#"+id;
+    children.push(UI.Row({key:"model-"+id,fillMaxWidth:true,spacing:8,verticalAlignment:"center"},[
+      UI.Column({weight:1,spacing:2},[
+        UI.Text({text:id,style:"titleSmall"}),
+        UI.Text({text:id.startsWith("group/")?"路由组":"模型",style:"bodySmall"})
+      ]),
+      UI.TextButton({text:chosen?"已选用":"设为聊天模型",enabled:!busy,
+        onClick:()=>task("正在配置供应商…",async()=>{
+          setStatus(await choose(active,id));setSelected(active.url+"#"+id);
+        })})
+    ]));
+  }
+  return UI.LazyColumn({fillMaxSize:true,padding:18,spacing:12,onLoad:load},children);
+}

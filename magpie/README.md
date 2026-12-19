@@ -1,20 +1,30 @@
 # Magpie 模型网关
 
-在 [Operit2](https://github.com/AAswordman/Operit2) 的模型设置里选择 [Magpie](https://github.com/yetone/magpie) 提供的模型或路由组。这个非官方插件只连接网关，不包含网关程序。
+在 [Operit2](https://github.com/AAswordman/Operit2) 的侧边栏或工具箱打开 **Magpie 控制台**，选择本机或空间中的电脑，搜索模型或路由组，点 **设为聊天模型**。默认配置无需输入 IP、端口和密钥。非官方插件，网关设备需安装 [Magpie](https://github.com/yetone/magpie)。
 
 ## 快速开始
 
-1. 在网关设备上安装 Magpie，添加至少一个可用供应商。如需自动切换，在 Magpie 中建立路由组并配置策略。保持应用运行，或在终端运行 `magpie serve`。
-2. 在 Operit2 的插件市场安装并启用「Magpie 模型网关」。也可以从 [GitHub 发布页](https://github.com/xinchenok/OperitForge/releases/tag/package-io-github-xinchenok-magpie-v1.0.0) 下载 .toolpkg 并本地导入。
-3. 在模型设置中新建供应商，选择 Magpie。同机默认地址为 `http://127.0.0.1:3425/v1`，本机默认密钥填 `magpie`。如果已启用访问控制，填网关签发的密钥。
-4. 测试连接，刷新模型列表，选择模型或 `group/组名`，保存后发起对话。测试连接只查询模型列表，不验证上游额度。
+1. 从 [GitHub 发布页](https://github.com/xinchenok/OperitForge/releases/tag/package-io-github-xinchenok-magpie-v1.1.0) 下载 .toolpkg，在 Operit2 导入并启用。从 1.0.0 升级可直接导入，保留现有供应商。
+2. 打开 **Magpie 控制台**。已有网关会自动读取模型。首次使用可点 **打开 Magpie 控制台** 启动本机 Magpie Web 并进入管理页，配置上游供应商。已有配置只需点 **启动网关**。这两个按钮要求 Operit 终端可以运行 magpie 命令。
+3. 返回面板点 **刷新设备和模型**。选用模型会自动创建或复用对应设备的 Operit 供应商，并切换全局聊天模型。也可在原生模型设置中继续添加模型。
+4. 点击 **路由组详情** 或 **查看额度** 可读取所选设备的 Magpie 信息。退出页面后服务继续运行，可从 Operit 终端关闭对应的 Operit Magpie Web 或 Gateway 会话。
 
-手机与网关分开时，127.0.0.1 指向运行 Operit Core 的设备。请使用 Core 能访问的受保护网关地址，跨网络优先使用 HTTPS 和专用密钥。不要把上游供应商密钥填入本插件。
+## 手机连接电脑
+
+在 Operit Link 配对两台设备并加入同一空间，确保双方具有 runtime.execute 权限。在手机插件面板点电脑名称，必要时点 **启动远端网关**。模型查询和对话通过 Tools.device 在电脑本机执行，无需向局域网开放网关端口。设备离线不会自动切换到其他设备。完整 Web 管理页面使用本机回环地址，需在网关所在设备打开。
+
+默认网关使用 127.0.0.1 的 3425 端口，Web 管理页使用 3430。使用非默认端口、独立服务器或自定义密钥时，在 Operit 原生模型设置中配置 Magpie 供应商，面板会读取已有配置。不要填入上游供应商密钥。远程直连建议使用 HTTPS 和专用网关密钥。
+
+## 聊天快捷命令
+
+- `/magpie devices` 查看空间设备和设备 ID。
+- `/magpie list` 查看本机模型，末尾可加设备 ID。
+- `/magpie use group/work` 选用路由组，末尾可加设备 ID。
 
 ## 能力与边界
 
 - 支持多轮文本、系统提示、模型列表、连接测试、输入量估算，以及上游返回的输入、输出和缓存用量。路由与故障切换由 Magpie 执行。
-- 一次性返回完整文本。暂不支持流式输出、多模态、原生工具调用和账户管理。输入估算值仅供参考。
+- 一次性返回完整文本。暂不支持流式输出、多模态和原生工具调用。输入估算值仅供参考。账户管理使用 Magpie 自带的 Web 界面。
 - 对话历史和网关密钥会发送给配置的网关。网关按自身设置转发请求。插件不读取本地订阅、不保存密钥、不上报统计。
 - 列表为空时检查 Magpie 供应商和密钥权限。出现 HTTP 401 时检查网关密钥，出现 429 时检查限流和路由组额度。
 
