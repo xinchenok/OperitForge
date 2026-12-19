@@ -101,3 +101,22 @@ test("控制面板发现设备，创建供应商，切换模型，复用管理�
   button("返回模型与设备")();
   assert.equal(state.web,"");
 });
+
+test("安卓安装区分 Termux 和 Linux，校验失败时禁止启动",async()=>{
+  const vm=require("node:vm"),fs=require("node:fs");
+  const t={info:async()=>({platform:"android",terminal:"termux"})};
+  const env={exports:{},Tools:{System:{terminal:t}}};
+  vm.runInNewContext(fs.readFileSync(__dirname+"/main.js","utf8"),env);
+  assert.match(env.mobileInstaller("termux"),/magpie-cli-android-arm64/);
+  assert.match(env.mobileInstaller("proot"),/magpie-cli-linux-arm64/);
+  assert.throws(()=>env.mobileInstaller("android-system"),/PRoot/);
+  t.run=async()=>({exitCode:46});
+  await assert.rejects(env.installAndroid(()=>{}),/SHA-256/);
+  t.run=async()=>({timedOut:true,sessionId:"setup"});
+  t.wait=async id=>{assert.equal(id,"setup");return {exitCode:0}};
+  t.create=async()=>({sessionId:"web"});
+  let launched=false;
+  t.screen=async()=>({commandRunning:launched,content:launched?"http://127.0.0.1:3430/?k=12345678901234567890":""});
+  t.exec=async(id,cmd)=>{assert.match(cmd,/operit-magpie\/bin.*magpie web/);launched=true;return {timedOut:true}};
+  assert.match(await env.installAndroid(()=>{}),/^http:\/\/127\.0\.0\.1:3430/);
+});

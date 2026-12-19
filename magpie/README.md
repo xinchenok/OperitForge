@@ -1,10 +1,19 @@
 # Magpie 模型网关
 
-在 [Operit2](https://github.com/AAswordman/Operit2) 的侧边栏或工具箱打开 **Magpie 控制台**，选择本机或空间中的电脑，搜索模型或路由组，点 **设为聊天模型**。默认配置无需输入 IP、端口和密钥。非官方插件，网关设备需安装 [Magpie](https://github.com/yetone/magpie)。
+在 [Operit2](https://github.com/AAswordman/Operit2) 的侧边栏或工具箱打开 **Magpie 控制台**，选择本机或空间设备。默认配置无需输入网关 IP、端口和密钥。本插件是 [Magpie](https://github.com/yetone/magpie) 的非官方客户端。
+
+## 安卓手机独立使用
+
+1. 在 Operit2 中安装并启用插件。手机需为 ARM64，默认终端选可用的 Linux（PRoot 或 chroot）或已连接的 Termux。普通 Android 系统 Shell 不支持安装。
+2. 打开 **Magpie 控制台 → 本机 → 安卓安装并打开 Magpie**。首次下载约 100 MB，需要终端能访问 GitHub Releases，并有 curl 或 wget、sha256sum 和 mktemp。请保持页面打开。
+3. 插件会按终端类型下载 Magpie 官方 v0.1.6826 的 Android 或 Linux ARM64 程序，核验 SHA-256 后安装到当前终端的 `~/.local/share/operit-magpie/bin`，启动本机 Web 服务。安装按钮不会修改系统 PATH。
+4. 在管理页配置上游供应商或登录已有账号。返回插件，点 **刷新设备和模型 → 设为聊天模型**。无需电脑。手机系统终止后台服务后，可点 **打开 Magpie 控制台** 重启。切换默认终端后需在新环境中重新安装。
+
+测试范围包括官方安装文件校验、模拟终端和 Windows Core。尚未在安卓真机上验证安装与 WebView。
 
 ## 快速开始
 
-1. 从 [GitHub 发布页](https://github.com/xinchenok/OperitForge/releases/tag/package-io-github-xinchenok-magpie-v1.1.0) 下载 .toolpkg，在 Operit2 导入并启用。从 1.0.0 升级可直接导入，保留现有供应商。
+1. 从 [GitHub 发布页](https://github.com/xinchenok/OperitForge/releases/tag/package-io-github-xinchenok-magpie-v1.2.0) 下载 .toolpkg，在 Operit2 导入并启用。从旧版升级可直接导入，保留现有供应商。
 2. 打开 **Magpie 控制台**。已有网关会自动读取模型。首次使用可点 **打开 Magpie 控制台** 启动本机 Magpie Web 并进入管理页，配置上游供应商。已有配置只需点 **启动网关**。这两个按钮要求 Operit 终端可以运行 magpie 命令。
 3. 返回面板点 **刷新设备和模型**。选用模型会自动创建或复用对应设备的 Operit 供应商，并切换全局聊天模型。也可在原生模型设置中继续添加模型。
 4. 点击 **路由组详情** 或 **查看额度** 可读取所选设备的 Magpie 信息。退出页面后服务继续运行，可从 Operit 终端关闭对应的 Operit Magpie Web 或 Gateway 会话。
