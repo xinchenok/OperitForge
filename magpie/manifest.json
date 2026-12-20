@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "toolpkg_id": "io.github.xinchenok.magpie",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "author": "xinchenok",
   "api_version": "2.0.1",
   "main": "main.js",
   "display_name": {"zh":"Magpie 模型网关","en":"Magpie Gateway"},
-  "description": {"zh":"在手机上运行 Magpie，或连接空间里的电脑。切换聊天模型和路由组，查看额度，设置网关自启。","en":"Run Magpie locally or use a paired computer. Select models and routing groups, check quotas and start the gateway with Operit."},
+  "description": {"zh":"在手机上运行 Magpie，连接空间设备，使用流式对话、工具调用和选图识别，管理模型、服务和账户。","en":"Use Magpie with streaming chat, tool calls and image questions. Manage models, services and paired devices."},
   "enabled_by_default": false,
   "subpackages": [],
   "resources": []

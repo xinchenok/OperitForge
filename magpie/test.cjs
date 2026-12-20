@@ -52,10 +52,11 @@ test("网关缺少已添加的模型时不执行全量同步",async()=>{
 test("原生模型设置默认免密，已有密钥配置继续可选",()=>{
   assert.deepEqual(provider.authMethods.map(m=>[m.id,m.kind]),[["local","none"],["key","api_key"]]);
 });
-test("导出四个供应商回调",()=>{
+test("导出四个供应商回调",async()=>{
   for (const k of ["listModels","testConnection","calculateInputTokens","sendMessage"])
     assert.equal(provider[k].function,plugin[k]);
-  assert.ok(call("calculateInputTokens").tokens > 10);
+  mock(async()=>{throw new Error("offline")});
+  assert.ok((await call("calculateInputTokens")).tokens > 10);
 });
 test("模型去重，保留路由组 ID",async()=>{
   mock(async o=>{
@@ -173,6 +174,14 @@ test("控制面板发现设备，创建供应商，切换模型，复用管理�
   assert.equal(nodes(plugin.control(ctx)).find(n=>n.kind==="WebView").props.url,"http://127.0.0.1:3430/?k=12345678901234567890");
   button("返回模型与设备")();
   assert.equal(state.web,"");
+  await button("账户")();
+  assert.ok(button("使用统计"));
+  await button("设备")();
+  assert.ok(button("连接诊断"));
+  await button("服务")();
+  assert.ok(button("重启"));
+  await button("模型")();
+  assert.ok(button("刷新参数"));
 });
 
 test("安卓安装区分 Termux 和 Linux，校验失败时禁止启动",async()=>{

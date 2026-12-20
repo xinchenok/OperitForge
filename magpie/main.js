@@ -42,7 +42,8 @@ async function request(config, path, data) {
   if (/[\r\n]/.test(key)) throw new Error("网关密钥格式无效。");
   const headers = {Accept:"application/json"};
   if (credential) headers.Authorization="Bearer "+key;
-  const options = {url, headers, method:data ? "POST" : "GET", follow_redirects:false, responseType:"text"};
+  const options = {url, headers, method:data ? "POST" : "GET", follow_redirects:false, responseType:"text",
+    connect_timeout:8,read_timeout:path==="/messages/count_tokens"?10:data?180:15};
   if (data) {
     headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(data);
@@ -50,8 +51,17 @@ async function request(config, path, data) {
   let response;
   const host = node ? await deviceTools(node,data ? 180000 : 15000) : Tools;
   try {
-    response = await host.Net.http(options);
+    if (data && data.stream && !node && typeof OkHttpClientBuilder==="function") {
+      const client=new OkHttpClientBuilder().followRedirects(false).retryOnConnectionFailure(false).readTimeout(180000).build();
+      const reader=streamReader();
+      headers.Accept="text/event-stream";
+      response=await client.streamExecute({url,method:"POST",headers,body:options.body,bodyType:"text"},reader.feed);
+      if (Number(response.statusCode)===200) return reader.finish(response.content);
+    } else {
+      response = await host.Net.http(options);
+    }
   } catch (error) {
+    if (error && /^流式响应/.test(error.message)) throw error;
     if (node) throw new Error("空间设备请求失败，请检查设备在线状态、执行权限及远端 Magpie。");
     throw new Error("无法连接 Magpie。请检查服务、端口和运行 Operit Core 的设备能否访问该地址。");
   }
@@ -66,6 +76,64 @@ async function request(config, path, data) {
   catch (_) { throw new Error("返回内容不是 JSON，请检查是否误填了管理页面地址。"); }
   if (!result || result.error) throw new Error("Magpie 返回错误，请检查上游配置及日志。");
   return result;
+}
+
+function streamReader() {
+  let buffer="",raw="",seen=false,done=false,thinking=false,usage,reason="",text="",failed=false;
+  const calls=new Map();
+  function emit(chunk) {
+    if (chunk && typeof sendIntermediateResult==="function") sendIntermediateResult({chunk});
+  }
+  function line(value) {
+    if (!value.startsWith("data:")) return;
+    const s=value.slice(5).trim();
+    if (!s) return;
+    seen=true;
+    if (s==="[DONE]") {done=true;return;}
+    let event;
+    try {event=JSON.parse(s);} catch (_) {failed=true;return;}
+    if (event.error) {failed=true;return;}
+    if (event.usage) usage=event.usage;
+    const c=event.choices?.[0];
+    if (!c) return;
+    if (c.finish_reason) done=true;
+    const d=c.delta||c.message||{};
+    const thought=d.reasoning_content||d.reasoning;
+    if (typeof thought==="string" && thought) {
+      emit((thinking?"":"<think>")+thought);thinking=true;reason+=thought;
+    }
+    if (typeof d.content==="string" && d.content) {
+      emit((thinking?"</think>\n":"")+d.content);thinking=false;text+=d.content;
+    }
+    for(const part of d.tool_calls||[]) {
+      const i=part.index??0;
+      const call=calls.get(i)||{index:i,id:"",type:"function",function:{name:"",arguments:""}};
+      if (part.id) call.id=part.id;
+      call.function.name+=part.function?.name||"";
+      call.function.arguments+=part.function?.arguments||"";
+      calls.set(i,call);
+    }
+  }
+  function push(chunk) {
+    if(!seen) raw+=chunk;
+    buffer+=chunk;
+    const lines=buffer.split("\n");buffer=lines.pop();
+    for(const s of lines) line(s.trim());
+    if(seen) raw="";
+  }
+  return {
+    feed(e){if(e.type==="chunk" && e.chunk) push(e.chunk);},
+    finish(body){
+      if(!seen && !raw) push(body||"");
+      if(buffer) line(buffer.trim());
+      if(!seen) {
+        try {return JSON.parse(raw);} catch (_) {throw new Error("流式响应无法解析。");}
+      }
+      if(thinking) emit("</think>\n");
+      if(failed || !done) throw new Error("流式响应中断，请重新发送。");
+      return {choices:[{message:{content:text,reasoning_content:reason,tool_calls:Array.from(calls.values())}}],usage};
+    }
+  };
 }
 
 function tokens(...values) {
@@ -87,7 +155,8 @@ function modelOption(row,id) {
     caps.max_output_tokens,limits.output,row.top_provider?.max_completion_tokens,row.outputTokenLimit);
   const name=[row.display_name,row.name,row.magpie_label].find(s=>typeof s==="string" && s.trim());
   const model={id,name:id.startsWith("group/")?"路由组 · "+(name||id.slice(6)):name||id,
-    capabilities:{imageInput:false,toolCall:false}};
+    capabilities:{imageInput:row.modalities?.input?.includes("image")===true || caps.supports_vision===true || row.vision===true,
+      toolCall:row.tool_call===true || row.supported_parameters?.includes("tools")===true}};
   if (context) model.contextTokens=context;
   if (output) model.outputTokens=context?Math.min(context,output):output;
   const efforts=[row.reasoning_levels,row.supported_reasoning_levels,row.efforts,caps.reasoning_effort]
@@ -113,6 +182,22 @@ async function listModels({eventPayload:{config}}) {
     seen.add(id);
     models.push(modelOption(row,id));
   }
+  if(config.providerId && Tools.Files) {
+    const path=syncPath(config.providerId);
+    if((await Tools.Files.exists(path)).exists) {
+      const guard=JSON.parse((await Tools.Files.read(path)).content);
+      if(guard.until>Date.now()) {
+        if(guard.ids.some(id=>!seen.has(id))) throw new Error("同步期间模型列表发生变化，已中止写入。");
+        const current=new Map(models.map(m=>[m.id,m]));
+        if(guard.single) {
+          const one=current.get(guard.single);
+          if(!one) throw new Error("目标模型已不可用。");
+          return {models:guard.snapshot.map(m=>m.id===guard.single?mergeLimits(one,m):m)};
+        }
+        for(const saved of guard.snapshot||[]) mergeLimits(current.get(saved.id),saved);
+      }
+    }
+  }
   return {models};
 }
 
@@ -124,15 +209,88 @@ async function testConnection(event) {
   } catch (e) { return {success:false, error:e.message}; }
 }
 
-function history(turns) {
+function toolDefinitions(p) {
+  if(!p.config?.enableToolCall) return [];
+  const used=new Set();
+  return (p.availableTools||[]).filter(t=>t && t.name).map((t,i)=>{
+    let name=t.name.replace(/[^a-zA-Z0-9_-]/g,"_").slice(0,64);
+    const stem=name.slice(0,44);
+    let suffix=0;
+    while(used.has(name)) name=stem+"_"+i+"_"+(++suffix);
+    used.add(name);
+    const properties=Object.create(null),required=[];
+    for(const item of t.parametersStructured||[]) {
+      if(!item.name) continue;
+      const type=({int:"integer",float:"number",double:"number",bool:"boolean"})[item.type]||item.type;
+      properties[item.name]={type:["number","integer","boolean","object","array"].includes(type)?type:"string",description:item.description||""};
+      if(type==="array") properties[item.name].items={};
+      if(item.required) required.push(item.name);
+    }
+    let parameters={type:"object",properties,required};
+    if(!t.parametersStructured?.length && t.parameters) {
+      try {
+        const parsed=typeof t.parameters==="string"?JSON.parse(t.parameters):t.parameters;
+        if(parsed?.type==="object") parameters=parsed;
+      } catch (_) {}
+    }
+    return {original:t.name,wire:{type:"function",function:{name,description:t.description||"",parameters}}};
+  });
+}
+
+function visionContent(content) {
+  const parts=[],re=/data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/]+=*/gi;
+  let match,last=0;
+  while((match=re.exec(content))) {
+    if(match.index>last) parts.push({type:"text",text:content.slice(last,match.index)});
+    parts.push({type:"image_url",image_url:{url:match[0]}});
+    last=re.lastIndex;
+  }
+  if (!last) return content;
+  if(last<content.length) parts.push({type:"text",text:content.slice(last)});
+  return parts;
+}
+
+function plainArgument(v) {
+  if(v?.kind==="string") return v.text;
+  if(v?.kind==="number") return v.number;
+  if(v?.kind==="boolean") return v.enabled;
+  if(v?.kind==="null") return null;
+  if(v?.kind==="array") return v.items.map(plainArgument);
+  if(v?.kind==="object") return Object.fromEntries(Object.entries(v.fields.values).map(([k,t])=>[k,plainArgument(t)]));
+  return v;
+}
+function history(turns,p={},defs=[]) {
   const roles = {SYSTEM:"system", SUMMARY:"system", USER:"user", ASSISTANT:"assistant",
     TOOL_CALL:"assistant", TOOL_RESULT:"user", SWITCH:"system"};
   const messages = [];
+  const pending=new Map();
   for (const t of turns || []) {
     const kind = String(t.kind).toUpperCase();
+    if(defs.length && Array.isArray(t.parts)) {
+      const calls=t.parts.filter(x=>x.kind==="tool_call" && x.toolCallId && x.toolName && !x.incomplete);
+      if(calls.length) {
+        const tool_calls=calls.map(x=>{
+          const name=defs.find(d=>d.original===x.toolName)?.wire.function.name||x.toolName;
+          pending.set(x.toolCallId,x.toolName);
+          return {id:x.toolCallId,type:"function",function:{name,arguments:x.arguments?.values?JSON.stringify(plainArgument({kind:"object",fields:x.arguments})):x.content||"{}"}};
+        });
+        messages.push({role:"assistant",content:t.parts.filter(x=>x.kind==="markdown").map(x=>x.content).join("")||null,tool_calls});
+        continue;
+      }
+      const results=t.parts.filter(x=>x.kind==="tool_result" && pending.has(x.toolCallId));
+      if(results.length) {
+        for(const x of results) {messages.push({role:"tool",tool_call_id:x.toolCallId,content:x.content||""});pending.delete(x.toolCallId);}
+        continue;
+      }
+    }
     if (typeof t.content !== "string" || !t.content.trim()) continue;
     const prefix = kind === "TOOL_RESULT" ? "[工具结果 " + (t.toolName || "") + "]\n" : "";
-    messages.push({role:roles[kind] || "user", content:prefix + t.content});
+    const content=prefix+t.content;
+    messages.push({role:roles[kind] || "user",content:kind==="USER" && p.config?.enableDirectImageProcessing?visionContent(content):content});
+  }
+  if(pending.size) {
+    for(const m of messages) if(m.tool_calls) m.tool_calls=m.tool_calls.filter(c=>!pending.has(c.id));
+    return messages.filter(m=>!m.tool_calls || m.tool_calls.length || m.content);
   }
   return messages;
 }
@@ -140,9 +298,12 @@ function history(turns) {
 async function sendMessage({eventPayload:p}) {
   const model = (p.config.modelId || p.config.modelName || "").trim();
   if (!model) throw new Error("请先选择 Magpie 模型或填写 group/组名。");
-  const messages = history(p.chatHistory);
+  const defs=toolDefinitions(p);
+  const messages = history(p.chatHistory,p,defs);
   if (!messages.length) throw new Error("未收到可发送的文本。");
-  const body = {model, messages, stream:false};
+  const body = {model, messages, stream:!!(p.stream && !target(p.config.apiEndpoint) && typeof OkHttpClientBuilder==="function")};
+  if (body.stream) body.stream_options={include_usage:true};
+  if(defs.length) body.tools=defs.map(d=>d.wire);
   for (const param of p.modelParameters || p.config.modelParameters || []) {
     if (!param || param.isEnabled===false || param.enabled===false) continue;
     const name=param.apiName || param.name;
@@ -157,12 +318,24 @@ async function sendMessage({eventPayload:p}) {
     } else if (name==="reasoning_effort" && typeof value==="string") body.reasoning_effort=value;
     else if (name==="response_format" && value && typeof value==="object" && !Array.isArray(value)) body.response_format=value;
   }
+  if (p.enableThinking===false) body.reasoning_effort="none";
+  else if(p.enableThinking===true && !body.reasoning_effort) body.reasoning_effort="medium";
   const r = await request(p.config, "/chat/completions", body);
   const choice = r.choices && r.choices[0];
   const content = choice && choice.message && choice.message.content;
   const text = Array.isArray(content) ? content.map(x => x && x.text || "").join("") : content;
-  if (typeof text !== "string" || !text.trim()) throw new Error("模型未返回文本，请检查模型能力和输出长度限制。");
-  const result = {text};
+  const thought=choice?.message?.reasoning_content||choice?.message?.reasoning;
+  const result={text:(typeof thought==="string" && thought?"<think>"+thought+"</think>\n":"")+(typeof text==="string"?text:"")};
+  if (defs.length && choice?.message?.tool_calls?.length) {
+    result.toolCalls=choice.message.tool_calls.map((call,i)=>{
+      const def=defs.find(d=>d.wire.function.name===call.function?.name);
+      if(!def) throw new Error("模型请求了未注册的工具。");
+      const args=typeof call.function.arguments==="string"?JSON.parse(call.function.arguments||"{}"):call.function.arguments||{};
+      if(!args || Array.isArray(args) || typeof args!=="object") throw new Error("工具参数格式错误。");
+      return {index:i,id:call.id||"call_"+i,type:"function",function:{name:def.original,arguments:JSON.stringify(args)}};
+    });
+  }
+  if(!result.text.trim() && !result.toolCalls) throw new Error("模型未返回文本，请检查模型能力和输出长度限制。");
   if (r.usage) {
     const u = r.usage;
     result.usage = {};
@@ -174,7 +347,26 @@ async function sendMessage({eventPayload:p}) {
   return result;
 }
 
-function calculateInputTokens({eventPayload:p}) {
+async function calculateInputTokens({eventPayload:p}) {
+  if(p.config?.modelId) {
+    try {
+      const turns=history(p.chatHistory,p);
+      const body={model:p.config.modelId,messages:turns.filter(t=>t.role!=="system").map(t=>{
+        if(!Array.isArray(t.content)) return t;
+        return {...t,content:t.content.map(part=>{
+          if(part.type!=="image_url") return part;
+          const [prefix,data]=part.image_url.url.split(",");
+          return {type:"image",source:{type:"base64",media_type:prefix.slice(5).split(";")[0],data}};
+        })};
+      })};
+      const system=turns.filter(t=>t.role==="system").map(t=>t.content).join("\n");
+      if(system) body.system=system;
+      const defs=toolDefinitions(p);
+      if(defs.length) body.tools=defs.map(({wire:{function:f}})=>({name:f.name,description:f.description,input_schema:f.parameters}));
+      const r=await request(p.config,"/messages/count_tokens",body);
+      if(Number.isSafeInteger(r.input_tokens) && r.input_tokens>0) return {tokens:r.input_tokens};
+    } catch (_) { /* 网关不提供计数时使用本地估算。 */ }
+  }
   let tokens = 0;
   for (const {content} of history(p.chatHistory)) {
     const ascii = content.replace(/[^\x00-\x7f]/g,"").length;
@@ -211,7 +403,7 @@ exports.registerToolPkg = function registerToolPkg() {
   }
   ToolPkg.registerCoreCommand({id:"magpie", name:"magpie", title,
     description:{zh:"列出空间设备、网关模型或切换聊天模型",en:"List devices and select Magpie models"},
-    usage:"/magpie [devices | list | sync | use <model> | version | autostart <on|off|status>] [device-id]", function:command});
+    usage:"/magpie [devices | list | sync | refresh <model> | use <model> | version | autostart <on|off|status>] [device-id]", function:command});
   return true;
 };
 
@@ -254,17 +446,62 @@ async function inventory(device) {
   return r.split(/\r?\n/).filter(x=>x.startsWith("- ") && x.includes(" | source: ")).map(x=>x.slice(2).split(" | source: ")[0]);
 }
 
-async function syncModels(device) {
+function syncPath(id) {return ToolPkg.getLocalDataDir()+"/sync-"+encodeURIComponent(id)+".json";}
+async function saveLocal(path,value) {
+  const dir=ToolPkg.getLocalDataDir();
+  if (!(await Tools.Files.exists(dir)).exists) await Tools.Files.mkdir(dir,true);
+  await Tools.Files.write(path,JSON.stringify(value));
+}
+function mergeLimits(model,old) {
+  if(!model) return;
+  if(!model.contextTokens && old.contextTokens) model.contextTokens=old.contextTokens;
+  if(!model.outputTokens && old.outputTokens) model.outputTokens=Math.min(old.outputTokens,model.contextTokens||Infinity);
+  return model;
+}
+function savedSpec(profile) {
+  const v=profile.listed||{};
+  const m={id:profile.id,name:v.name||profile.id,contextTokens:v.context?.maxContextTokens,
+    outputTokens:v.maxOutputTokens,creditRate:v.creditRate??undefined};
+  if(v.capabilities) m.capabilities={imageInput:v.capabilities.directImage,toolCall:v.capabilities.toolCall};
+  if(v.thinking) {
+    m.efforts=v.thinking.efforts||[];
+    m.canDisableThinking=v.thinking.toggle;
+  }
+  return JSON.parse(JSON.stringify(m));
+}
+async function syncModels(device,single) {
   const p=await findProfile(device);
   if (!p) throw new Error("请先选用一个模型，创建 Magpie 供应商。");
   const info=await core("model","provider-show",p.id);
   const saved=typeof info==="string"?info.split(/\r?\n/).filter(s=>s.startsWith("- ")).map(s=>s.slice(2).trim()):info.models.map(m=>m.id);
   const ids=await inventory(device);
   const live=new Set(ids);
-  const missing=saved.filter(id=>!live.has(id));
+  if(single && !saved.includes(single)) {
+    if(!live.has(single)) throw new Error("目标模型已不可用。");
+    await core("model","provider-model-add",p.id,single);
+    return "已添加 "+single;
+  }
+  const missing=(single?[single]:saved).filter(id=>!live.has(id));
   if (!live.size || missing.length) throw new Error("网关列表不完整，已保留原配置。缺少："+(missing.slice(0,3).join("、")||"全部模型"));
-  await core("model","provider-model-sync",p.id);
-  return "已同步 "+live.size+" 个模型和路由组，保留手动设置。";
+  const path=syncPath(p.id);
+  const snapshot=[];
+  for(const id of saved) {
+    const profile=await core("model","profile-show",p.id,id);
+    if(profile?.id!==id) throw new Error("未读到原模型参数，已取消同步。");
+    snapshot.push(savedSpec(profile));
+  }
+  await saveLocal(path,{ids:single?[single]:saved,snapshot,single:single||"",until:Date.now()+300000});
+  try {
+    const r=await core("model","provider-model-sync",p.id);
+    const match=typeof r==="string" && r.match(/removed (\d+).*total (\d+)/i);
+    const removed=Number(match?match[1]:r.removedCount),total=Number(match?match[2]:r.totalCount);
+    if(removed>0) throw new Error("OP 报告移除 "+removed+" 个模型，请检查模型绑定。");
+    if(removed!==0 || !Number.isInteger(total) || total<saved.length) throw new Error("无法确认同步结果，请刷新模型。");
+    const after=await core("model","provider-show",p.id);
+    const ids=typeof after==="string"?after.split(/\r?\n/).filter(s=>s.startsWith("- ")).map(s=>s.slice(2).trim()):after.models.map(m=>m.id);
+    if(ids.length!==total || saved.some(id=>!ids.includes(id))) throw new Error("同步结果与 OP 现有模型不一致。");
+    return single?"已刷新 "+single:"已同步 "+total+" 个模型和路由组";
+  } finally {await saveLocal(path,{until:0,ids:[]});}
 }
 
 async function choose(device,model) {
@@ -300,11 +537,12 @@ async function command({eventPayload:{args=[]}}) {
     const list=await devices();
     return {stdout:list.map(d=>d.name+" · "+(d.node||"local")+" · "+(d.online?"在线":"离线")).join("\n")+"\n",json:list};
   }
-  const id=op==="use"?node:arg;
+  const id=op==="use" || op==="refresh"?node:arg;
   const device=!id || id==="local"?local:(await devices()).find(d=>d.node===id);
   if (!device || !device.online) throw new Error("设备离线或不在当前空间。");
-  if (op==="sync") {
-    const message=await syncModels(device);
+  if (op==="sync" || op==="refresh") {
+    if(op==="refresh" && !arg) throw new Error("请指定模型 ID。");
+    const message=await syncModels(device,op==="refresh"?arg:undefined);
     return {stdout:message+"\n",json:{message}};
   }
   if (op!=="list" && op!=="use") throw new Error("用法：/magpie devices、/magpie list、/magpie sync 或 /magpie use 模型ID [设备ID]");
@@ -341,7 +579,7 @@ async function latestRelease(kind) {
   const asset=(data.assets||[]).find(a=>a.name===name);
   if (!/^v\d+\.\d+\.\d+$/.test(data.tag_name) || !asset || !/^sha256:[0-9a-f]{64}$/.test(asset.digest))
     throw new Error("官方发行信息缺少对应架构的文件或 SHA-256。");
-  return {tag:data.tag_name,digests:{[name]:asset.digest.slice(7)}};
+  return {tag:data.tag_name,size:Number.isSafeInteger(asset.size)?asset.size:0,digests:{[name]:asset.digest.slice(7)}};
 }
 function mobileInstaller(kind,release=fallbackRelease) {
   const asset=assetName(kind);
@@ -361,9 +599,10 @@ function mobileInstaller(kind,release=fallbackRelease) {
     'f=$(mktemp "$d/.download.XXXXXX") || exit 42',
     "trap 'rm -f -- \"$f\"' EXIT",
     'url='+url,
-    'if command -v curl >/dev/null; then curl -fLsS --connect-timeout 15 --retry 2 --max-time 180 -o "$f" "$url" || exit 45',
-    'elif command -v wget >/dev/null; then wget -T 60 -t 2 -O "$f" "$url" || exit 45',
+    'if command -v curl >/dev/null; then curl -fLsS --connect-timeout 15 --retry 2 --max-time 180 -o "$f" "$url" &',
+    'elif command -v wget >/dev/null; then wget -q -T 60 -t 2 -O "$f" "$url" &',
     'else exit 44; fi',
+    'pid=$!; while kill -0 "$pid" 2>/dev/null; do echo "MAGPIE_BYTES=$(wc -c < "$f")"; sleep 1; done; wait "$pid" || exit 45',
     'valid "$f" || exit 46',
     'test ! -s "$d/magpie" || exit 0',
     'chmod 700 "$f" && mv -f "$f" "$d/magpie" || exit 42',
@@ -418,22 +657,57 @@ async function setAuto(enabled) {
   await Tools.Files.write(preferencePath(),JSON.stringify({enabled}));
   if (await autoEnabled()!==enabled) throw new Error("自启设置未保存，请检查本机插件目录。");
 }
-let starting;
-async function ensureGateway() {
-  if (await runningSession(Tools,"Operit Magpie Gateway") || await runningSession(Tools,"Operit Magpie Web")) return "已在运行";
+async function health(host=Tools) {
+  const begin=Date.now();
   try {
-    const r=await Tools.Net.http({url:endpoint+"/models",method:"GET",connect_timeout:1,read_timeout:2,follow_redirects:false});
-    if (Number(r.statusCode)>0) return "本机端口已在使用";
-  } catch (_) { /* 本机没有运行中的网关。 */ }
+    const r=await host.Net.http({url:endpoint+"/models",method:"GET",connect_timeout:2,read_timeout:3,follow_redirects:false});
+    if(Number(r.statusCode)===200) {
+      try {if(Array.isArray(JSON.parse(r.content).data)) return "在线 · "+(Date.now()-begin)+" ms";} catch (_) {}
+    }
+    return "端口已占用 · HTTP "+r.statusCode;
+  } catch (_) {return "未连接";}
+}
+async function stopManaged(host=Tools) {
+  let closed=0;
+  for (const name of ["Operit Magpie Web","Operit Magpie Gateway"]) {
+    const session=await runningSession(host,name);
+    if(session) {
+      const result=await host.System.terminal.close(session.sessionId);
+      if(result?.closed===false) throw new Error("终端未关闭，请检查服务状态。");
+      closed++;
+    }
+  }
+  return closed;
+}
+let starting,lastStart=0;
+async function ensureGateway() {
+  const state=await health();
+  if(state!=="未连接") return state;
+  if(Date.now()-lastStart<12000) return "启动中";
+  const gateway=await runningSession(Tools,"Operit Magpie Gateway");
+  const web=await runningSession(Tools,"Operit Magpie Web");
+  if (gateway || web) {
+    await Tools.System.sleep(1500);
+    const check=await health();
+    if(check!=="未连接") return check;
+    if(web && !consoleLink((await Tools.System.terminal.screen(web.sessionId)).content)) return "正在安装或启动";
+    if(gateway) await Tools.System.terminal.close(gateway.sessionId);
+  }
   const t=Tools.System.terminal;
   const info=await t.info();
   const mobile=String(info.platform).toLowerCase()==="android";
   if (mobile) assetName(info.terminal);
   const command=mobile?findExe+'exec "$bin" serve':"magpie serve";
   const r=await t.run({sessionName:"Operit Magpie Gateway",command,waitMs:1200,...profile(info)});
-  if (!r.timedOut && r.exitCode===47) return "尚未安装，请先点「安装或打开 Magpie」";
+  if (!r.timedOut && Number(r.exitCode)===47) return "尚未安装，请先点「安装或打开 Magpie」";
   if (!r.timedOut && r.exitCode!==0) throw failure("自启失败",r,info.terminal);
-  return "已启动本机网关";
+  lastStart=Date.now();
+  let ready=await health();
+  for(let n=0;n<3 && ready==="未连接" && Tools.System.sleep;n++){
+    await Tools.System.sleep(500);
+    ready=await health();
+  }
+  return ready==="未连接"?"启动中，请稍后诊断":ready;
 }
 async function startOnOpen() {
   if (starting) return starting;
@@ -479,14 +753,8 @@ async function installAndroid(notify) {
   notify("正在检查本机组件…");
   const run=command=>t.run({sessionName,command,waitMs:1800,...profile(info)});
   let r=old?{sessionId:old.sessionId,timedOut:true}:await run(findExe+'echo MAGPIE_READY && exec "$bin"'+webArgs);
-  if (!r.timedOut && r.exitCode===47) {
-    notify("未找到本机程序，正在查询最新正式版…");
-    let release;
-    try {release=await latestRelease(info.terminal);}
-    catch (_) {release=fallbackRelease;notify("无法查询最新版，改用已核验的 "+release.tag);}
-    r=await run(mobileInstaller(info.terminal)+' && echo MAGPIE_READY && exec '+managedExe+webArgs);
-  }
-  const sid=r.sessionId;
+  let bytes=0;
+  let sid=r.sessionId;
   let ready=false;
   for (let n=0;n<120;n++) {
     let screen={};
@@ -495,10 +763,20 @@ async function installAndroid(notify) {
     }
     const output=[r.output,screen.content].filter(Boolean).join("\n");
     ready=ready || output.includes("MAGPIE_READY");
+    if (!r.timedOut && !ready && Number(r.exitCode)===47 && !bytes) {
+      notify("未找到本机程序，正在查询最新正式版…");
+      const release=await latestRelease(info.terminal).catch(()=>fallbackRelease);
+      bytes=release.size||-1;
+      r=await run(mobileInstaller(info.terminal,release)+' && echo MAGPIE_READY && exec '+managedExe+webArgs);
+      sid=r.sessionId;
+      continue;
+    }
     if (!r.timedOut) throw failure(ready?"启动失败":"安装失败",{...r,output},info.terminal);
-    const link=consoleLink(r.output) || consoleLink(screen.content);
+    const link=consoleLink(screen.content) || consoleLink(r.output);
     if(link && screen.commandRunning!==false) return link;
-    notify(ready?"已校验，正在启动本机管理页…":"正在下载或校验 Magpie · "+(n*5+2)+" 秒");
+    const counters=output.match(/MAGPIE_BYTES=\s*\d+/g)||[];
+    const received=Number((counters.pop()||"").split("=")[1]||0);
+    notify(ready?"正在启动本机管理页…":received?"下载 Magpie · "+(bytes>0?Math.min(100,Math.floor(received*100/bytes))+"% · ":"")+(received/1048576).toFixed(1)+" MB":"正在下载或校验 Magpie · "+(n*5+2)+" 秒");
     r=await t.wait(sid,ready?900:5000);
   }
   throw new Error("等待超时，请查看 Operit Magpie Web 终端。再次点击可重连。");
@@ -539,14 +817,40 @@ async function launch(device,web) {
 async function inspectGateway(device,action) {
   const host=device.node?await deviceTools(device.node,30000):Tools;
   const terminal=host.System.terminal;
-  const receipt=await terminal.hiddenExec((await executable(terminal))+(action==="quota"?" quota":" groups"),
+  const receipt=await terminal.hiddenExec((await executable(terminal))+(action==="quota"?" quota":action==="usage"?" usage 7d":" groups"),
     {executorKey:"magpie-inspect",timeoutMs:20000});
   if (receipt.timedOut || receipt.exitCode!==0) throw new Error("未能读取网关信息，请检查目标设备的终端与 Magpie 安装。");
   return receipt.output.replace(/\x1b\[[0-9;]*m/g,"").trim() || "暂无数据";
 }
 
+function describeModel(m) {
+  const c=m.capabilities||{};
+  return [m.name||m.id,m.id,m.contextTokens?"上下文 "+m.contextTokens:"",m.outputTokens?"最大输出 "+m.outputTokens:"",
+    c.imageInput?"图片输入":"",c.toolCall?"工具调用":"",m.efforts?.length?"推理 "+m.efforts.join(" / "):"",
+    m.creditRate!==undefined?"额度倍率 "+m.creditRate:""].filter(Boolean).join("\n");
+}
+async function previewImage(ctx,device,id,prompt) {
+  if(device.id) throw new Error("请选择本机或空间设备。");
+  const pick=await ctx.openFilePicker({picker:"image",allowMultiple:false,maxContentBytes:10485760});
+  if(pick.cancelled || !pick.files?.length) return "已取消选图";
+  const file=pick.files[0];
+  const mime=file.mimeType || "image/"+String(file.name||file.path).split(".").pop().replace(/^jpg$/i,"jpeg");
+  if(!/^image\/(jpeg|png|webp|gif)$/i.test(mime) || file.size>10485760) throw new Error("请选择 10 MB 内的 PNG、JPEG、WebP 或 GIF。");
+  const image=file.contentBase64||(await Tools.Files.readBinary(file.path)).contentBase64;
+  if(!image) throw new Error("未读到图片内容。");
+  const result=await sendMessage({eventPayload:{config:{modelId:id,apiEndpoint:device.url,enableDirectImageProcessing:true},
+    chatHistory:[{kind:"USER",content:(prompt||"请描述这张图片。")+"\ndata:"+mime+";base64,"+image}]}});
+  return result.text;
+}
 function control(ctx) {
   const {UI}=ctx;
+  const [specs,setSpecs]=ctx.useState("specs",[]);
+  const [favorites,setFavorites]=ctx.useState("favorites",[]);
+  const [page,setPage]=ctx.useState("page","模型");
+  const [source,setSource]=ctx.useState("source","全部");
+  const [prompt,setPrompt]=ctx.useState("prompt","");
+  const [version,setVersion]=ctx.useState("version","");
+  const [latency,setLatency]=ctx.useState("latency","");
   const [all,setAll]=ctx.useState("devices",[local]);
   const [active,setActive]=ctx.useState("active",local);
   const [models,setModels]=ctx.useState("models",[]);
@@ -565,7 +869,7 @@ function control(ctx) {
     setBusy(true);
     setStatus(message);
     try { await fn(); }
-    catch(e) { setStatus(String(e.message || e).slice(0,600)); }
+    catch(e) { setStatus(safeDiagnostic(e.message || e)||"操作失败，请检查网关和终端状态。"); }
     finally {lock.current=false;setBusy(false);}
   }
   async function refresh(device) {
@@ -574,13 +878,30 @@ function control(ctx) {
     setModels([]);
     setFilter("");
     if (!device.online) {setStatus("设备离线，请在空间中重新连接。");return;}
-    const ids=await inventory(device);
+    setSpecs([]);setSource("全部");setLatency("");setVersion("");
+    const begin=Date.now();
+    let ids;
+    if(!device.id) {
+      try {
+        const result=await listModels({eventPayload:{config:{apiEndpoint:device.url}}});
+        setSpecs(result.models);
+        ids=result.models.map(m=>m.id);
+      } catch (e) {
+        if(!/401|403/.test(e.message)) throw e;
+        ids=await inventory(device);
+      }
+    } else ids=await inventory(device);
+    setLatency((Date.now()-begin)+" ms");
     setModels(ids);
     setStatus(ids.length ? "网关已连接 · "+ids.length+" 个模型和路由组" : "尚无模型。请打开控制台添加供应商。");
   }
   async function load() {
     await task("正在查找空间设备…",async()=>{
       let list=[local],warning="";
+      try {
+        const file=ToolPkg.getLocalDataDir()+"/favorites.json";
+        if((await Tools.Files.exists(file)).exists) setFavorites(JSON.parse((await Tools.Files.read(file)).content));
+      } catch (_) {warning=" · 收藏读取失败";}
       try {setAutomatic(await autoEnabled());} catch (_) {warning=" · 自启设置读取失败";}
       try {
         const info=await Tools.System.terminal.info();
@@ -603,16 +924,37 @@ function control(ctx) {
   ]);
   const children=[
     UI.Text({text:"Magpie",style:"headlineMedium"}),
-    UI.Text({text:"选择网关设备",style:"titleMedium"}),
+    UI.FlowRow({spacing:6},["模型","服务","设备","账户"].map(label=>UI.FilledTonalButton({
+      text:(page===label?"● ":"")+label,onClick:()=>{
+        setPage(label);setDetail("");
+        if(label==="服务" && !active.node && !active.id) return task("检查本机服务…",async()=>{
+          setStatus(await health());
+          if(!version) setVersion(await versionAction());
+        });
+      },enabled:!busy
+    }))),
+    UI.Text({text:"网关设备",style:"titleMedium"}),
     UI.FlowRow({spacing:8},all.map(d=>UI.FilledTonalButton({
       key:d.id||d.url,enabled:!busy && d.online,
       text:(d.url===active.url?"✓  ":"")+d.name+(d.online?"":" · 离线"),
       onClick:()=>task("正在连接 "+d.name+"…",()=>refresh(d))
     }))),
     UI.Card({fillMaxWidth:true},[UI.Column({padding:16,spacing:10},[
-      UI.Text({text:active.name,style:"titleLarge"}),
+      UI.Text({text:active.name+(latency?" · "+latency:""),style:"titleLarge"}),
       UI.Text({text:status,style:"bodyMedium"}),
-      ...(!active.node && !active.id?[
+      ...(page==="服务" && !active.node && !active.id?[
+        UI.Text({text:version||"本机服务",style:"titleMedium"}),
+        UI.FlowRow({spacing:6},["启动","停止","重启"].map(label=>UI.FilledTonalButton({text:label,enabled:!busy,
+          onClick:()=>task(label+"中…",async()=>{
+            const start=Date.now();
+            if(label!=="启动") {
+              const count=await stopManaged();
+              lastStart=0;
+              if(label==="停止"){setStatus(count?"已停止插件服务":"没有插件启动的服务");setLatency("");return;}
+              await Tools.System.sleep(600);
+            }
+            const result=await ensureGateway();setStatus(result+" · 耗时 "+(Date.now()-start)+" ms");
+          })}))),
         UI.Row({fillMaxWidth:true,verticalAlignment:"center",spacing:10},[
           UI.Text({text:"随 Operit 启动网关",style:"titleMedium",weight:1}),
           UI.Switch({checked:auto,enabled:!busy,onCheckedChange:value=>task("保存自启设置…",async()=>{
@@ -621,8 +963,10 @@ function control(ctx) {
           })})
         ]),
         UI.FlowRow({spacing:8},[
-          UI.TextButton({text:"检查主程序版本",enabled:!busy,onClick:()=>task("正在检查版本…",async()=>setStatus(await versionAction()))}),
-          UI.TextButton({text:"更新 Magpie 主程序",enabled:!busy,onClick:()=>task("正在执行 Magpie 官方更新…",async()=>setStatus(await versionAction(true)))})
+          UI.TextButton({text:"检查主程序版本",enabled:!busy,onClick:()=>task("正在检查版本…",async()=>{const v=await versionAction();setVersion(v);setStatus("版本已读取");})}),
+          UI.TextButton({text:"更新 Magpie 主程序",enabled:!busy,onClick:()=>task("正在执行 Magpie 官方更新…",async()=>{
+            const v=await versionAction(true);setVersion(v);setStatus(await health());
+          })})
         ])
       ]:[]),
       ...(mobile && !active.node && !active.id?[
@@ -635,26 +979,40 @@ function control(ctx) {
         ...(!active.id && (!mobile || active.node)?[UI.FilledTonalButton({text:active.node?"启动远端网关":"启动网关",enabled:!busy && active.online,
           onClick:()=>task("正在启动 Magpie…",async()=>{await launch(active,false);await refresh(active);})})]:[]),
         UI.TextButton({text:"刷新设备和模型",enabled:!busy,onClick:load}),
-        UI.FilledTonalButton({text:"同步全部模型及参数",enabled:!busy && active.online,
+        ...(page==="设备" && !active.id?[UI.TextButton({text:"连接诊断",enabled:!busy,onClick:()=>task("诊断中…",async()=>{
+          const host=active.node?await deviceTools(active.node):Tools;
+          const result=await health(host);
+          const info=await host.System.terminal.info();
+          setStatus(result);setDetail([active.name,info.platform,info.terminal,active.node||"127.0.0.1:3425"].join("\n"));
+        })})]:[]),
+        ...(page==="模型"?[UI.FilledTonalButton({text:"同步全部模型及参数",enabled:!busy && active.online,
           onClick:()=>task("正在同步模型参数…",async()=>{
             const message=await syncModels(active);
             await refresh(active);
             setStatus(message);
-          })}),
-        ...(!active.id?["路由组详情","查看额度"].map((label,i)=>UI.TextButton({text:label,enabled:!busy && active.online,
+          })})]:[]),
+        ...(page==="账户" && !active.id?["路由组详情","查看额度","使用统计"].map((label,i)=>UI.TextButton({text:label,enabled:!busy && active.online,
           onClick:()=>task("正在读取"+label+"…",async()=>{
-            setDetail(await inspectGateway(active,i?"quota":"groups"));setStatus(active.name+" · "+label);
+            setDetail(await inspectGateway(active,["groups","quota","usage"][i]));setStatus(active.name+" · "+label);
           })})):[])
       ])
     ])]),
     ...(detail?[UI.Text({text:detail,style:"bodyMedium"}),UI.TextButton({text:"收起详情",onClick:()=>setDetail("")})]:[]),
-    UI.Text({text:"聊天模型",style:"titleMedium"}),
+    ...(page==="账户" && active.id?[UI.Text({text:"请在该网关的 Magpie 控制台查看账户信息。"})]:[]),
+    ...(page==="模型"?[UI.Text({text:"聊天模型 · "+models.length,style:"titleMedium"}),
+    UI.FlowRow({spacing:6},[...new Set(["全部","收藏",...models.map(id=>id.split("/")[0])])].map(name=>
+      UI.TextButton({text:(source===name?"✓ ":"")+name,onClick:()=>setSource(name)}))),
     UI.TextField({value:filter,label:"搜索模型或路由组",singleLine:true,fillMaxWidth:true,onValueChange:setFilter})
+    ]:[])
   ];
-  const visible=models.filter(id=>id.toLowerCase().includes(filter.trim().toLowerCase()));
+  if(page!=="模型") return UI.LazyColumn({key:"magpie-home",fillMaxSize:true,padding:18,spacing:12,onLoad:load},children);
+  const visible=models.filter(id=>(source==="全部" || (source==="收藏"?favorites.includes(active.url+"#"+id):id.split("/")[0]===source)) && id.toLowerCase().includes(filter.trim().toLowerCase()));
+  if(specs.some(m=>m.capabilities.imageInput))children.push(UI.TextField({label:"图片问题",value:prompt,onValueChange:setPrompt,fillMaxWidth:true}));
   if (!visible.length && models.length) children.push(UI.Text({text:"没有匹配的模型。"}));
   for (const id of visible) {
     const chosen=selected===active.url+"#"+id;
+    const spec=specs.find(m=>m.id===id);
+    const fav=active.url+"#"+id;
     children.push(UI.Row({key:"model-"+id,fillMaxWidth:true,spacing:8,verticalAlignment:"center"},[
       UI.Text({text:id.startsWith("group/")?"路由组 · "+id.slice(6):id,style:"titleMedium",weight:1}),
       UI.TextButton({text:chosen?"已选用":"设为聊天模型",enabled:!busy,
@@ -662,6 +1020,27 @@ function control(ctx) {
           setStatus(await choose(active,id));setSelected(active.url+"#"+id);
         })})
     ]));
+    children.push(UI.FlowRow({key:"actions-"+id,spacing:6},[
+      UI.TextButton({text:favorites.includes(fav)?"★ 已收藏":"☆ 收藏",enabled:!busy,onClick:()=>task("保存收藏…",async()=>{
+        const next=favorites.includes(fav)?favorites.filter(x=>x!==fav):[...favorites,fav];
+        await saveLocal(ToolPkg.getLocalDataDir()+"/favorites.json",next);setFavorites(next);setStatus("收藏已更新");
+      })}),
+      UI.TextButton({text:"参数",onClick:()=>task("读取模型参数…",async()=>{
+        let value=spec;
+        if(!value) {
+          const p=await findProfile(active);
+          if(p) value=savedSpec(await core("model","profile-show",p.id,id));
+        }
+        setDetail(value?describeModel(value):id);setStatus("模型参数");
+      })}),
+      UI.TextButton({text:"刷新参数",enabled:!busy,onClick:()=>task("正在刷新 "+id,async()=>{
+        const message=await syncModels(active,id);
+        await refresh(active);setStatus(message);
+      })}),
+      ...(spec?.capabilities.imageInput?[UI.TextButton({text:"选择图片识别",enabled:!busy,onClick:()=>task("正在识别图片…",async()=>{
+        setDetail(await previewImage(ctx,active,id,prompt));setStatus("图片处理完成");
+      })})]:[])
+    ]));
   }
-  return UI.LazyColumn({fillMaxSize:true,padding:18,spacing:12,onLoad:load},children);
+  return UI.LazyColumn({key:"magpie-home",fillMaxSize:true,padding:18,spacing:12,onLoad:load},children);
 }
