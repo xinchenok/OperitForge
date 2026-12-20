@@ -831,9 +831,14 @@ async function startGateway() {
   if (!r.timedOut && r.exitCode!==0) throw failure("自启失败",r,info.terminal);
   lastStart=Date.now();
   let ready=await health();
-  for(let n=0;n<3 && ready==="未连接" && Tools.System.sleep;n++){
-    await Tools.System.sleep(500);
+  for(let n=0;n<8 && ready==="未连接" && Tools.System.sleep;n++){
+    await Tools.System.sleep(n<3?500:1000);
     ready=await health();
+  }
+  if(ready==="未连接" && r.sessionId && t.screen) {
+    const screen=await t.screen(r.sessionId);
+    if(screen.commandRunning===false) throw new Error("网关进程已退出，请检查终端和 Magpie 安装。");
+    return "启动等待超时，请在设备页检查连接";
   }
   return ready==="未连接"?"启动中，请稍后诊断":ready;
 }
@@ -924,18 +929,19 @@ async function launch(device,web) {
   const host=device.node?await deviceTools(device.node,30000):Tools;
   const terminal=host.System.terminal;
   const name=web?"Operit Magpie Web":"Operit Magpie Gateway";
+  if(!web && !device.node) return ensureGateway();
+  if(!web && (await health(host))!=="未连接") return "";
   let session=await runningSession(host,name);
-  if (!session) session=await terminal.create(name);
-  const sid=session.sessionId;
-  let screen=await terminal.screen(sid);
+  let screen;
   let receipt;
-  if (!screen.commandRunning) {
+  if (!session) {
     const exe=await executable(terminal);
-    receipt=await terminal.exec(sid,exe+(web?" web --addr 127.0.0.1:3430 --no-open":" serve"),2400);
-    if(!device.node) await trackSession(name,{sessionId:sid,timedOut:receipt.timedOut});
-    if (!receipt.timedOut && receipt.exitCode!==0)
-      throw failure("启动失败",receipt,session.terminal || "终端");
+    receipt=await terminal.run({sessionName:name,command:exe+(web?webArgs:" serve"),waitMs:2400});
+    session=receipt;
+    if(!device.node) await trackSession(name,receipt);
+    if (!receipt.timedOut && receipt.exitCode!==0) throw failure("启动失败",receipt,receipt.terminal || "终端");
   }
+  const sid=session.sessionId;
   if (!web) return "";
   for (let n=0;n<25;n++) {
     screen=await terminal.screen(sid);
@@ -944,7 +950,7 @@ async function launch(device,web) {
     if (!screen.commandRunning) break;
     await new Promise(resolve=>setTimeout(resolve,350));
   }
-  throw new Error("未取得管理链接，请检查 Magpie Web 终端或 3430 端口是否被占用。");
+  throw new Error("未取得管理链接，请检查 Magpie Web 终端。");
 }
 
 async function inspectGateway(device,action) {
@@ -1147,7 +1153,7 @@ function control(ctx) {
       ]:[]),
       UI.FlowRow({spacing:8},[
         ...(!mobile && !active.node && !active.id?[UI.Button({text:"打开 Magpie 控制台",enabled:!busy,
-          onClick:()=>task("正在打开管理页面…",async()=>{setWeb(await launch(active,true));setStatus("返回后可刷新模型列表。");})})]:[]),
+          onClick:()=>task("正在打开管理页面…",async()=>{setWeb(await exclusive("service",()=>launch(active,true)));await saveLocal(optionPath("paused"),false);setStatus("返回后可刷新模型列表。");})})]:[]),
         ...(!active.id && (!mobile || active.node)?[UI.FilledTonalButton({text:active.node?"启动远端网关":"启动网关",enabled:!busy && active.online,
           onClick:()=>task("正在启动 Magpie…",async()=>{await launch(active,false);await refresh(active);})})]:[]),
         UI.TextButton({text:"刷新设备和模型",enabled:!busy,onClick:load}),
