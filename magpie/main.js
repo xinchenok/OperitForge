@@ -6,31 +6,50 @@ const nodePrefix = "http://127.0.0.1:3425/operit-device/";
 
 function target(apiEndpoint) {
   if (!(apiEndpoint || "").startsWith(nodePrefix)) return "";
-  const id = apiEndpoint.slice(nodePrefix.length).replace(/\/v1\/?$/, "");
-  if (!/^[a-zA-Z0-9_.:-]+$/.test(id)) throw new Error("设备标识无效，请重新选择空间设备。");
-  return id;
+  const match = /^([a-zA-Z0-9_:-][a-zA-Z0-9_.:-]*)\/v1\/?$/.exec(apiEndpoint.slice(nodePrefix.length));
+  if (!match) throw new Error("设备标识无效，请重新选择空间设备。");
+  return match[1];
 }
 
 function base(config) {
   let url = (config.apiEndpoint || endpoint).trim().replace(/\/+$/, "");
-  if (!/^https?:\/\/[^/?#@\s]+(?:\/[^?#\s]*)?$/i.test(url))
+  if (/[\x00-\x20\x7f\\]/.test(url) || !/^https?:\/\/(?:[a-z0-9._-]+|\[[a-f0-9:]+\])(?::\d{1,5})?(?:\/[^?#]*)?$/i.test(url))
     throw new Error("请填写 Magpie 的 HTTP 或 HTTPS 服务地址，不含查询参数。");
   url = url.replace(/\/(chat\/completions|models)$/i, "");
+  url=url.replace(/^http:\/\/localhost(?=[:/]|$)/i,"http://127.0.0.1");
   return /\/v1$/i.test(url) ? url : url + "/v1";
+}
+
+async function deviceTools(id,timeoutMs=15000) {
+  const peer=(await devices()).find(d=>d.node===id && id);
+  if (!peer || !peer.online) throw new Error("空间设备已离线或不在当前空间，请重新选择。");
+  try {return Tools.device(id,{timeoutMs});}
+  catch (_) {throw new Error("空间设备无法连接，请检查 Link 和执行权限。");}
 }
 
 async function request(config, path, data) {
   const node = target(config.apiEndpoint);
-  const url = (node ? endpoint : base(config)) + path;
-  const headers = {Accept:"application/json", Authorization:"Bearer " + ((config.apiKey || "").trim() || "magpie")};
+  const root = node ? endpoint : base(config);
+  const url = root + path;
+  const key=(config.apiKey||"").trim();
+  const credential=key && key!=="magpie";
+  const loopback=/^http:\/\/(?:127\.0\.0\.1|\[::1\])(?::\d{1,5})?\//i.test(root);
+  if (!loopback && !/^https:\/\//i.test(root))
+    throw new Error("远程直连请使用 HTTPS 和网关密钥，或通过 Operit 空间选择设备。");
+  if (!credential && root!==endpoint && root!=="http://[::1]:3425/v1")
+    throw new Error("本机免密仅用于默认回环地址。自定义地址请选择网关密钥。");
+  if (node && credential) throw new Error("空间设备不会接收本机密钥，请选择本机免密。");
+  if (/[\r\n]/.test(key)) throw new Error("网关密钥格式无效。");
+  const headers = {Accept:"application/json"};
+  if (credential) headers.Authorization="Bearer "+key;
   const options = {url, headers, method:data ? "POST" : "GET", follow_redirects:false, responseType:"text"};
   if (data) {
     headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(data);
   }
   let response;
+  const host = node ? await deviceTools(node,data ? 180000 : 15000) : Tools;
   try {
-    const host = node ? Tools.device(node, {timeoutMs:data ? 180000 : 15000}) : Tools;
     response = await host.Net.http(options);
   } catch (error) {
     if (node) throw new Error("空间设备请求失败，请检查设备在线状态、执行权限及远端 Magpie。");
@@ -162,16 +181,16 @@ const local = {node:"",name:"本机",url:endpoint,online:true};
 async function devices() {
   const graph = await core("link","space","topology");
   if (!graph || !Array.isArray(graph.devices)) throw new Error("无法读取空间设备，请检查 Operit Link。");
-  return [local, ...graph.devices.filter(d=>d.deviceId && d.deviceId !== graph.currentDeviceId)
-    .map(d=>({node:d.deviceId,name:d.deviceName || d.deviceId,
-      online:d.online !== false,url:nodePrefix+d.deviceId+"/v1"}))];
+  return [local, ...graph.devices.filter(d=>typeof d.deviceId==="string" && /^[a-zA-Z0-9_:-][a-zA-Z0-9_.:-]*$/.test(d.deviceId) && d.deviceId !== graph.currentDeviceId)
+    .map(d=>({node:d.deviceId,name:"空间 · "+String(d.deviceName || d.deviceId).replace(/[\x00-\x1f|\u202a-\u202e\u2066-\u2069]/g," ").slice(0,48)+" · "+d.deviceId.slice(-6),
+      online:d.online === true,url:nodePrefix+d.deviceId+"/v1"}))];
 }
 
 async function profiles() {
   const r = await core("model","provider-list");
   if (Array.isArray(r.providers)) return r.providers.filter(p=>p.providerTypeId===typeId);
   if (typeof r!=="string" || !/Providers:| \| /.test(r)) throw new Error("无法读取 Operit 供应商列表。");
-  return r.split(/\r?\n/).filter(line=>line.includes(" | "+typeId+" | ")).map(line=>{
+  return r.split(/\r?\n/).filter(line=>line.startsWith("- ") && line.split(" | ")[2]===typeId).map(line=>{
     const cols=line.slice(2).split(" | ");
     return {id:cols[0],name:cols[1],endpoint:cols[cols.length-1].trim()};
   });
@@ -431,7 +450,7 @@ async function executable(terminal) {
 
 async function launch(device,web) {
   if (device.id || (web && device.node)) throw new Error("管理页面仅可在网关本机启动。");
-  const host=device.node?Tools.device(device.node):Tools;
+  const host=device.node?await deviceTools(device.node,30000):Tools;
   const terminal=host.System.terminal;
   const name=web?"Operit Magpie Web":"Operit Magpie Gateway";
   let session=await runningSession(host,name);
@@ -457,7 +476,7 @@ async function launch(device,web) {
 }
 
 async function inspectGateway(device,action) {
-  const host=device.node?Tools.device(device.node):Tools;
+  const host=device.node?await deviceTools(device.node,30000):Tools;
   const terminal=host.System.terminal;
   const receipt=await terminal.hiddenExec((await executable(terminal))+(action==="quota"?" quota":" groups"),
     {executorKey:"magpie-inspect",timeoutMs:20000});
@@ -507,10 +526,11 @@ function control(ctx) {
         if (String(info.platform).toLowerCase()==="android") setMobile(info.terminal || "unknown");
       } catch (_) { setMobile(""); }
       try { list=await devices(); } catch(e) {warning=" · 暂时无法读取空间设备";}
-      const extras=(await profiles()).filter(p=>p.endpoint && !target(p.endpoint) && p.endpoint!==endpoint);
-      list.push(...extras.map(p=>({id:p.id,url:p.endpoint,name:p.name,online:true,node:""})));
+      const extras=(await profiles()).filter(p=>p.endpoint && !p.endpoint.startsWith(nodePrefix) && p.endpoint!==endpoint);
+      list.push(...extras.map(p=>({id:p.id,url:p.endpoint,name:"自定义 · "+p.name,online:true,node:""})));
       setAll(list);
-      const next=list.find(d=>d.url===active.url)||local;
+      const next=list.find(d=>d.url===active.url && d.id===active.id);
+      if (!next) {setModels([]);setStatus("原设备已不可用，请重新选择。");return;}
       try {await refresh(next);}
       catch(e) {setStatus((next.node?"请检查远端网关和空间执行权限。":"尚未连接，请先打开 Magpie。")+warning);}
     });

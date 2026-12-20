@@ -27,7 +27,7 @@ test("导出四个供应商回调",()=>{
 test("模型去重，保留路由组 ID",async()=>{
   mock(async o=>{
     assert.equal(o.url,"http://127.0.0.1:3425/v1/models");
-    assert.equal(o.headers.Authorization,"Bearer magpie");
+    assert.equal(o.headers.Authorization,undefined);
     return {statusCode:200,content:JSON.stringify({data:[null,{}, {id:"a"}, {id:"a"}, {id:"group/work"}]})};
   });
   assert.deepEqual((await call("listModels")).models.map(x=>x.id),["a","group/work"]);
@@ -65,10 +65,12 @@ test("拒绝无效地址和空响应",async()=>{
 
 test("空间请求在目标节点执行，离线时不回退至本机",async()=>{
   let localCalls=0;
-  global.Tools={Net:{http(){localCalls++}},device(node){
+  global.Tools={SoftwareSettings:{exec:async()=>({currentDeviceId:"me",devices:[{deviceId:"core-office",online:true}]})},Net:{http(){localCalls++}},device(node){
     assert.equal(node,"core-office");
     return {Net:{http:async o=>{
       assert.equal(o.url,"http://127.0.0.1:3425/v1/models");
+      assert.equal(o.headers.Authorization,undefined);
+      assert.equal(o.follow_redirects,false);
       return {statusCode:200,content:'{"data":[{"id":"group/work"}]}'};
     }}};
   }};
@@ -77,6 +79,37 @@ test("空间请求在目标节点执行，离线时不回退至本机",async()=>
   Tools.device=()=>{throw new Error("offline")};
   await assert.rejects(plugin.listModels(e),/空间设备/);
   assert.equal(localCalls,0);
+});
+test("外部免密、伪装本机地址和远程明文连接在发送前被拒绝",async()=>{
+  let sent=0;
+  global.Tools={Net:{http(){sent++;}}};
+  for (const [apiEndpoint,apiKey] of [
+    ["https://example.org",""],["https://example.org","magpie"],
+    ["http://127.0.0.1.example.org:3425",""],["http://127.0.0.1:3425@host","secret"],
+    ["http://192.168.1.2:3425","secret"],["http://localhost:3430",""],
+    ["http://127.0.0.1:3425/operit-device/../v1",""],["http://127.0.0.1:3425/other",""],
+    ["https://example.org","test\r\nmalformed"]
+  ]) {
+    const e={eventPayload:{...event.eventPayload,config:{apiEndpoint,apiKey,modelId:"demo"}}};
+    await assert.rejects(plugin.sendMessage(e),/地址|HTTPS|密钥|设备/);
+  }
+  assert.equal(sent,0);
+});
+test("跨设备不发送个人密钥，离线、已移除及本机节点均不转发",async()=>{
+  let sent=0;
+  const config={apiEndpoint:"http://127.0.0.1:3425/operit-device/peer/v1",apiKey:"private"};
+  const graph={currentDeviceId:"local",devices:[{deviceId:"peer",online:true}]};
+  global.Tools={SoftwareSettings:{exec:async()=>graph},device(){sent++;},Net:{http(){sent++}}};
+  const run=()=>plugin.listModels({eventPayload:{config}});
+  await assert.rejects(run(),/密钥/);
+  config.apiKey="";
+  graph.devices[0].online=false;
+  await assert.rejects(run(),/离线/);
+  graph.devices[0].online=true;graph.currentDeviceId="peer";
+  await assert.rejects(run(),/空间/);
+  graph.devices=[];
+  await assert.rejects(run(),/空间/);
+  assert.equal(sent,0);
 });
 test("控制面板发现设备，创建供应商，切换模型，复用管理终端",async()=>{
   assert.deepEqual(entries,["toolbox","main_sidebar_plugins"]);
@@ -96,7 +129,7 @@ test("控制面板发现设备，创建供应商，切换模型，复用管理�
     return "ok";
   }},System:{terminal:{screen:async()=>({commandRunning:true,content:"http://127.0.0.1:3430/?k=12345678901234567890\n  the link carries a key"})}}};
   await plugin.control(ctx).props.onLoad();
-  await button("书房电脑")();
+  await button("空间 · 书房电脑 · b")();
   await button("设为聊天模型")();
   assert.deepEqual(calls.at(-1),["model","use","mock-provider","group/work"]);
   assert.equal(calls.find(a=>a[1]==="provider-create")[4],"http://127.0.0.1:3425/operit-device/b/v1");
