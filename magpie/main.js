@@ -133,8 +133,11 @@ exports.registerToolPkg = function registerToolPkg() {
   }
   ToolPkg.registerAiProvider({
     id:"magpie", displayName:"Magpie", category:"relay", defaultEndpoint:endpoint,
-    description:"连接自建 Magpie 网关。默认密钥为 magpie，也可使用网关签发的密钥。",
-    authMethods:[{id:"key", kind:"api_key", label:"Magpie 网关密钥"}],
+    description:"连接本机或空间设备上的 Magpie 网关。",
+    authMethods:[
+      {id:"local",kind:"none",label:"本机免密",labels:{zh:"本机免密",en:"Local · no key"}},
+      {id:"key",kind:"api_key",label:"网关密钥",labels:{zh:"网关密钥",en:"Gateway key"}}
+    ],
     listModels:{function:listModels}, testConnection:{function:testConnection},
     sendMessage:{function:sendMessage}, calculateInputTokens:{function:calculateInputTokens}
   });
@@ -191,17 +194,11 @@ async function inventory(device) {
 async function choose(device,model) {
   let p=await findProfile(device);
   if (!p) {
-    const result=await core("model","provider-create","Magpie · "+device.name,typeId,device.url,"--auth-method","key");
+    const result=await core("model","provider-create","Magpie · "+device.name,typeId,device.url,"--auth-method","local");
     const id=result.providerId || (String(result).match(/Created provider (\S+)/)||[])[1];
     if (!id) throw new Error("创建供应商失败，请检查 Operit 模型设置。");
-    p={id,models:[],apiKeyLength:0};
+    p={id,models:[]};
   }
-  if (!device.id && p.apiKeyLength===undefined) {
-    const info=await core("model","provider-show",p.id);
-    p.apiKeyLength=typeof info==="string" ? Number((info.match(/API key length: (\d+)/)||[])[1]) : info.apiKeyLength;
-    if (typeof info==="string") p.models=info.split(/\r?\n/).filter(s=>s.startsWith("- ")).map(s=>({id:s.slice(2)}));
-  }
-  if (!device.id && p.apiKeyLength===0) await core("model","provider-set-key",p.id,"magpie");
   if (!Array.isArray(p.models)) {
     const info=await core("model","provider-show",p.id);
     p.models=typeof info==="string" ? info.split(/\r?\n/).filter(s=>s.startsWith("- ")).map(s=>({id:s.slice(2)})) : info.models;

@@ -16,6 +16,9 @@ const event = {eventPayload:{config:{modelId:"group/work"}, chatHistory:[
 ], modelParameters:[{name:"temperature",value:0},{name:"model",value:"bad"}]}};
 const call = name => provider[name].function(event);
 const mock = http => {global.Tools = {Net:{http}};};
+test("原生模型设置默认免密，已有密钥配置继续可选",()=>{
+  assert.deepEqual(provider.authMethods.map(m=>[m.id,m.kind]),[["local","none"],["key","api_key"]]);
+});
 test("导出四个供应商回调",()=>{
   for (const k of ["listModels","testConnection","calculateInputTokens","sendMessage"])
     assert.equal(provider[k].function,plugin[k]);
@@ -97,6 +100,8 @@ test("控制面板发现设备，创建供应商，切换模型，复用管理�
   await button("设为聊天模型")();
   assert.deepEqual(calls.at(-1),["model","use","mock-provider","group/work"]);
   assert.equal(calls.find(a=>a[1]==="provider-create")[4],"http://127.0.0.1:3425/operit-device/b/v1");
+  assert.deepEqual(calls.find(a=>a[1]==="provider-create").slice(-2),["--auth-method","local"]);
+  assert.ok(!calls.some(a=>a[1]==="provider-set-key"));
   await button("本机")();
   await button("打开 Magpie 控制台")();
   assert.equal(nodes(plugin.control(ctx)).find(n=>n.kind==="WebView").props.url,"http://127.0.0.1:3430/?k=12345678901234567890");
