@@ -6,14 +6,20 @@
 
 1. 在 Operit2 中安装并启用插件。手机需为 ARM64，默认终端选可用的 Linux（PRoot 或 chroot）或已连接的 Termux。普通 Android 系统 Shell 不支持安装。
 2. 打开 **Magpie 控制台 → 本机 → 安装或打开 Magpie**。首次下载约 100 MB，需要终端能访问 GitHub Releases，并有 curl 或 wget、sha256sum 和 mktemp。请保持页面打开。
-3. 插件会按终端类型下载 Magpie 官方 v0.1.6826 的 Android 或 Linux ARM64 程序，核验 SHA-256 后安装到当前终端的 `~/.local/share/operit-magpie/bin`，启动本机 Web 服务。安装按钮不会修改系统 PATH。
-4. 在管理页配置上游供应商或登录已有账号。返回插件，点 **刷新设备和模型 → 设为聊天模型**。无需电脑。手机系统终止后台服务后，可点 **安装或打开 Magpie** 重启，已校验的文件无需重复下载。切换默认终端后需在新环境中重新安装。
+3. 插件先使用当前终端 `~/.local/share/operit-magpie/bin/magpie` 或 PATH 中的程序。仅当两处均找不到时，才查询 GitHub 最新正式版，按终端类型下载 Android 或 Linux ARM64 文件并校验 SHA-256。查询失败时使用已核验的 v0.1.6918 安装包。不会修改系统 PATH。
+4. 在管理页配置上游供应商或登录已有账号。返回插件，点 **刷新设备和模型 → 设为聊天模型**。无需电脑。不同 Linux 实例和 Termux 各有独立目录，若切换终端后找不到已有安装，先切回原来的默认终端。
+
+## 自启与更新
+
+- **Magpie 控制台 → 本机 → 随 Operit 启动网关** 默认关闭。开启后立即检查服务，Operit 创建和回到前台时也会尝试启动本机已有程序。自启不下载文件，不弹出管理页。设置按设备保存，关闭后不会中断当前对话。这个选项不负责手机开机启动或系统后台保活。
+- **检查主程序版本** 显示终端中安装的版本，安卓端还会查询官方正式版。**更新 Magpie 主程序** 调用官方 `magpie update`，可能重启服务。也可以使用 Magpie 自己的更新按钮。更新后直接重新打开即可，不会按旧版哈希覆盖程序。
+- Operit 插件版本和 Magpie 主程序版本分别管理。已经安装旧版插件时，直接更新插件，无需卸载。
 
 测试范围包括官方安装文件校验、模拟终端和 Windows Core。尚未在安卓真机上验证安装与 WebView。
 
 ## 桌面端快速开始
 
-1. 从 [GitHub 发布页](https://github.com/xinchenok/OperitForge/releases/tag/package-io-github-xinchenok-magpie-v1.2.1) 下载 .toolpkg，在 Operit2 导入并启用。从旧版升级可直接导入，保留现有供应商。
+1. 从 [GitHub 发布页](https://github.com/xinchenok/OperitForge/releases/tag/package-io-github-xinchenok-magpie-v1.3.0) 下载 .toolpkg，在 Operit2 导入并启用。从旧版升级可直接导入，保留现有供应商。
 2. 打开 **Magpie 控制台**。已有网关会自动读取模型。首次使用可点 **打开 Magpie 控制台** 启动本机 Magpie Web 并进入管理页，配置上游供应商。已有配置只需点 **启动网关**。这两个按钮要求 Operit 终端可以运行 magpie 命令。
 3. 返回面板点 **刷新设备和模型**。选用模型会自动创建或复用对应设备的 Operit 供应商，并切换全局聊天模型。也可在原生模型设置中继续添加模型。
 4. 点击 **路由组详情** 或 **查看额度** 可读取所选设备的 Magpie 信息。退出页面后服务继续运行，可从 Operit 终端关闭对应的 Operit Magpie Web 或 Gateway 会话。
@@ -27,6 +33,8 @@
 ## 聊天快捷命令
 
 - `/magpie devices` 查看空间设备和设备 ID。
+- `/magpie autostart on`、`off`、`status` 设置或查询自启。命令更改在下次启动或回到前台时生效。
+- `/magpie version` 查看本机主程序版本。
 - `/magpie list` 查看本机模型，末尾可加设备 ID。
 - `/magpie use group/work` 选用路由组，末尾可加设备 ID。
 

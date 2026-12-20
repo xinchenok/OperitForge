@@ -126,7 +126,11 @@ exports.sendMessage = sendMessage;
 exports.calculateInputTokens = calculateInputTokens;
 exports.control = control;
 exports.command = command;
+exports.startOnOpen = startOnOpen;
 exports.registerToolPkg = function registerToolPkg() {
+  for (const event of ["application_on_create","application_on_foreground"]) {
+    ToolPkg.registerAppLifecycleHook({id:"magpie_"+event,event,function:startOnOpen});
+  }
   ToolPkg.registerAiProvider({
     id:"magpie", displayName:"Magpie", category:"relay", defaultEndpoint:endpoint,
     description:"连接自建 Magpie 网关。默认密钥为 magpie，也可使用网关签发的密钥。",
@@ -141,7 +145,7 @@ exports.registerToolPkg = function registerToolPkg() {
   }
   ToolPkg.registerCoreCommand({id:"magpie", name:"magpie", title,
     description:{zh:"列出空间设备、网关模型或切换聊天模型",en:"List devices and select Magpie models"},
-    usage:"/magpie [devices | list | use <model>] [device-id]", function:command});
+    usage:"/magpie [devices | list | use <model> | version | autostart <on|off|status>] [device-id]", function:command});
   return true;
 };
 
@@ -209,6 +213,16 @@ async function choose(device,model) {
 
 async function command({eventPayload:{args=[]}}) {
   const [op="list",arg,node]=args;
+  if (op==="version") {
+    const message=await versionAction();
+    return {stdout:message+"\n",json:{message}};
+  }
+  if (op==="autostart") {
+    if (arg==="on" || arg==="off") await setAuto(arg==="on");
+    else if (arg && arg!=="status") throw new Error("用法：/magpie autostart on、off 或 status");
+    const enabled=await autoEnabled();
+    return {stdout:"Magpie 随 Operit 启动："+(enabled?"已开启":"已关闭")+"\n",json:{enabled}};
+  }
   if (op==="devices") {
     const list=await devices();
     return {stdout:list.map(d=>d.name+" · "+(d.node||"local")+" · "+(d.online?"在线":"离线")).join("\n")+"\n",json:list};
@@ -226,30 +240,47 @@ async function command({eventPayload:{args=[]}}) {
 // 管理链接只在当前会话中使用，不写入供应商配置。
 function consoleLink(text) {
   const normalized=String(text).replace(/\x1b\[[0-9;]*m/g,"").replace(/\r?\n(?=[a-zA-Z0-9_.~-]+(?:\r?\n|$))/g,"");
-  const hit=normalized.match(/http:\/\/127\.0\.0\.1:\d{1,5}\/[?#]k=[a-zA-Z0-9_.~-]{16,}/);
-  return hit ? hit[0] : "";
+  const hits=normalized.match(/http:\/\/127\.0\.0\.1:\d{1,5}\/[?#]k=[a-zA-Z0-9_.~-]{16,}/g);
+  return hits ? hits[hits.length-1] : "";
 }
 
 const mobilePath='PATH="$HOME/.local/share/operit-magpie/bin:$PATH" ';
 const androidHint="请在 Operit 终端设置中启用 Linux（PRoot）或连接 Termux，设为默认终端后重试。";
-function mobileInstaller(kind) {
+function assetName(kind) {
   if (!["termux","proot","chroot"].includes(kind)) throw new Error(androidHint);
-  const android=kind==="termux";
-  const asset=android?"android-arm64":"linux-arm64";
-  const sha=android?"ff7f024274871aa233b5a889a1acbf10d9f071d3fb17cc8ac1f279092444ba03":
-    "c2acb934e85f2dcc31d42e385330699420f742800f21d5ba194f1109e60135dc";
-  const url="https://github.com/yetone/magpie-releases/releases/download/v0.1.6826/magpie-cli-"+asset;
+  return kind==="termux"?"magpie-cli-android-arm64":"magpie-cli-linux-arm64";
+}
+const fallbackRelease={tag:"v0.1.6918",digests:{
+  "magpie-cli-android-arm64":"f746d5d075298d1ad03431c27e7788115b71b936974b5fa1fd430855a804eefe",
+  "magpie-cli-linux-arm64":"e0be79c8ca21cdefb7290df1f812e55667983f8668fd86d0e0a80f503a94fbbb"
+}};
+async function latestRelease(kind) {
+  const name=assetName(kind);
+  const r=await Tools.Net.http({url:"https://api.github.com/repos/yetone/magpie-releases/releases/latest",
+    method:"GET",responseType:"text",headers:{Accept:"application/vnd.github+json","User-Agent":"Operit-Magpie"},
+    connect_timeout:5,read_timeout:10});
+  if (Number(r.statusCode)!==200) throw new Error("查询 Magpie 正式版失败，HTTP "+r.statusCode);
+  const data=JSON.parse(r.content);
+  const asset=(data.assets||[]).find(a=>a.name===name);
+  if (!/^v\d+\.\d+\.\d+$/.test(data.tag_name) || !asset || !/^sha256:[0-9a-f]{64}$/.test(asset.digest))
+    throw new Error("官方发行信息缺少对应架构的文件或 SHA-256。");
+  return {tag:data.tag_name,digests:{[name]:asset.digest.slice(7)}};
+}
+function mobileInstaller(kind,release=fallbackRelease) {
+  const asset=assetName(kind);
+  const sha=release.digests[asset];
+  const url="https://github.com/yetone/magpie-releases/releases/download/"+release.tag+"/"+asset;
   // 使用独立目录，保留用户在其他位置安装的版本。
   return [
     '( umask 077',
     'case "$(uname -m)" in aarch64|arm64) ;; *) exit 41 ;; esac',
     'test -n "$HOME" || exit 42',
     'd="$HOME/.local/share/operit-magpie/bin"',
+    'if test -s "$d/magpie"; then chmod 700 "$d/magpie" || exit 42; exit 0; fi',
     'mkdir -p "$d" || exit 42',
     'command -v sha256sum >/dev/null || exit 43',
     'hash='+sha,
     'valid() { test -f "$1" && echo "$hash  $1" | sha256sum -c - >/dev/null 2>&1; }',
-    'if valid "$d/magpie"; then chmod 700 "$d/magpie" || exit 42; exit 0; fi',
     'f=$(mktemp "$d/.download.XXXXXX") || exit 42',
     "trap 'rm -f -- \"$f\"' EXIT",
     'url='+url,
@@ -257,6 +288,7 @@ function mobileInstaller(kind) {
     'elif command -v wget >/dev/null; then wget -T 60 -t 2 -O "$f" "$url" || exit 45',
     'else exit 44; fi',
     'valid "$f" || exit 46',
+    'test ! -s "$d/magpie" || exit 0',
     'chmod 700 "$f" && mv -f "$f" "$d/magpie" || exit 42',
     ')'
   ].join("\n");
@@ -287,16 +319,96 @@ async function runningSession(host,name,info) {
   } catch (_) {return undefined;}
 }
 
+const managedExe='"$HOME/.local/share/operit-magpie/bin/magpie"';
+const webArgs=" web --addr 127.0.0.1:0 --no-open";
+const findExe='bin='+managedExe+'; if [ ! -s "$bin" ]; then bin=$(command -v magpie) || exit 47; fi; if [ ! -x "$bin" ]; then chmod 700 "$bin" || exit 42; fi; ';
+function profile(info) {
+  return info.defaultProfileId?{profileId:info.defaultProfileId}:{};
+}
+
+// 仅按设备保存，避免空间同步在其他手机上启动进程。
+function preferencePath() {
+  return ToolPkg.getLocalDataDir().replace(/\/+$/,"")+"/autostart.json";
+}
+async function autoEnabled() {
+  const path=preferencePath();
+  if (!(await Tools.Files.exists(path)).exists) return false;
+  return JSON.parse((await Tools.Files.read(path)).content).enabled===true;
+}
+async function setAuto(enabled) {
+  const dir=ToolPkg.getLocalDataDir();
+  if (!(await Tools.Files.exists(dir)).exists) await Tools.Files.mkdir(dir,true);
+  await Tools.Files.write(preferencePath(),JSON.stringify({enabled}));
+  if (await autoEnabled()!==enabled) throw new Error("自启设置未保存，请检查本机插件目录。");
+}
+let starting;
+async function ensureGateway() {
+  if (await runningSession(Tools,"Operit Magpie Gateway") || await runningSession(Tools,"Operit Magpie Web")) return "已在运行";
+  try {
+    const r=await Tools.Net.http({url:endpoint+"/models",method:"GET",connect_timeout:1,read_timeout:2,follow_redirects:false});
+    if (Number(r.statusCode)>0) return "本机端口已在使用";
+  } catch (_) { /* 本机没有运行中的网关。 */ }
+  const t=Tools.System.terminal;
+  const info=await t.info();
+  const mobile=String(info.platform).toLowerCase()==="android";
+  if (mobile) assetName(info.terminal);
+  const command=mobile?findExe+'exec "$bin" serve':"magpie serve";
+  const r=await t.run({sessionName:"Operit Magpie Gateway",command,waitMs:1200,...profile(info)});
+  if (!r.timedOut && r.exitCode===47) return "尚未安装，请先点「安装或打开 Magpie」";
+  if (!r.timedOut && r.exitCode!==0) throw failure("自启失败",r,info.terminal);
+  return "已启动本机网关";
+}
+async function startOnOpen() {
+  if (starting) return starting;
+  starting=(async()=>{
+    try {
+      if (await autoEnabled()) await ensureGateway();
+    } catch (e) { console.warn("Magpie 自启失败："+safeDiagnostic(e.message)); }
+  })();
+  try {await starting;} finally {starting=undefined;}
+}
+
+async function versionAction(update=false) {
+  const t=Tools.System.terminal;
+  const info=await t.info();
+  const mobile=String(info.platform).toLowerCase()==="android";
+  if (mobile) assetName(info.terminal);
+  const prefix=mobile?findExe+'exec "$bin"':"magpie";
+  let r=await t.run({sessionName:"Operit Magpie "+(update?"Update":"Version"),
+    command:prefix+(update?" update":" --version"),waitMs:3000,...profile(info)});
+  const sid=r.sessionId;
+  for (let i=0;r.timedOut && i<(update?120:3);i++) r=await t.wait(sid,5000);
+  if (r.timedOut) return "任务仍在运行，可在 Operit 终端查看进度。";
+  if (r.exitCode===47) return "本机还没有 Magpie，请先安装。";
+  if (r.exitCode!==0) throw failure(update?"更新失败":"检查版本失败",r,info.terminal);
+  if (update) return "官方更新命令已完成。\n"+await versionAction(false);
+  const current=(String(r.output).match(/\b\d+\.\d+\.\d+\b/)||[])[0];
+  if (!current) return "未能识别主程序版本。"+safeDiagnostic(r.output);
+  const label="本机 Magpie "+current;
+  if (!mobile) return label;
+  try {
+    const release=await latestRelease(info.terminal);
+    return label+(release.tag==="v"+current?" · 已是最新正式版":" · 官方正式版 "+release.tag);
+  } catch (_) {return label+" · 暂时无法查询官方版本";}
+}
+
 async function installAndroid(notify) {
   const t=Tools.System.terminal;
   const info=await t.info();
   if (String(info.platform).toLowerCase()!=="android") throw new Error("请在安卓手机本机运行安装。");
   const sessionName="Operit Magpie Web";
   const old=await runningSession(Tools,sessionName,info);
-  const command=mobileInstaller(info.terminal)+' && echo MAGPIE_READY && exec "$HOME/.local/share/operit-magpie/bin/magpie" web --addr 127.0.0.1:0 --no-open';
+  assetName(info.terminal);
   notify("正在检查本机组件…");
-  let r=old?{sessionId:old.sessionId,timedOut:true}:await t.run({sessionName,command,waitMs:1800,
-    ...(info.defaultProfileId?{profileId:info.defaultProfileId}:{})});
+  const run=command=>t.run({sessionName,command,waitMs:1800,...profile(info)});
+  let r=old?{sessionId:old.sessionId,timedOut:true}:await run(findExe+'echo MAGPIE_READY && exec "$bin"'+webArgs);
+  if (!r.timedOut && r.exitCode===47) {
+    notify("未找到本机程序，正在查询最新正式版…");
+    let release;
+    try {release=await latestRelease(info.terminal);}
+    catch (_) {release=fallbackRelease;notify("无法查询最新版，改用已核验的 "+release.tag);}
+    r=await run(mobileInstaller(info.terminal)+' && echo MAGPIE_READY && exec '+managedExe+webArgs);
+  }
   const sid=r.sessionId;
   let ready=false;
   for (let n=0;n<120;n++) {
@@ -367,6 +479,7 @@ function control(ctx) {
   const [selected,setSelected]=ctx.useState("selected","");
   const [web,setWeb]=ctx.useState("web","");
   const [mobile,setMobile]=ctx.useState("mobile","");
+  const [auto,setAutomatic]=ctx.useState("auto",false);
   const [detail,setDetail]=ctx.useState("detail","");
   const lock=ctx.useRef("lock",false);
   async function task(message,fn) {
@@ -391,6 +504,7 @@ function control(ctx) {
   async function load() {
     await task("正在查找空间设备…",async()=>{
       let list=[local],warning="";
+      try {setAutomatic(await autoEnabled());} catch (_) {warning=" · 自启设置读取失败";}
       try {
         const info=await Tools.System.terminal.info();
         if (String(info.platform).toLowerCase()==="android") setMobile(info.terminal || "unknown");
@@ -420,6 +534,22 @@ function control(ctx) {
     UI.Card({fillMaxWidth:true},[UI.Column({padding:16,spacing:10},[
       UI.Text({text:active.name,style:"titleLarge"}),
       UI.Text({text:status,style:"bodyMedium"}),
+      ...(!active.node && !active.id?[
+        UI.Row({fillMaxWidth:true,verticalAlignment:"center",spacing:10},[
+          UI.Column({weight:1,spacing:3},[
+            UI.Text({text:"随 Operit 启动网关",style:"titleMedium"}),
+            UI.Text({text:"仅限本机。进入前台时检查，不自动下载或更新。关闭后不停止当前服务。",style:"bodySmall"})
+          ]),
+          UI.Switch({checked:auto,enabled:!busy,onCheckedChange:value=>task("保存自启设置…",async()=>{
+            await setAuto(value);setAutomatic(value);
+            setStatus(value?"已开启自启 · "+await ensureGateway():"已关闭自启");
+          })})
+        ]),
+        UI.FlowRow({spacing:8},[
+          UI.TextButton({text:"检查主程序版本",enabled:!busy,onClick:()=>task("正在检查版本…",async()=>setStatus(await versionAction()))}),
+          UI.TextButton({text:"更新 Magpie 主程序",enabled:!busy,onClick:()=>task("正在执行 Magpie 官方更新…",async()=>setStatus(await versionAction(true)))})
+        ])
+      ]:[]),
       ...(mobile && !active.node && !active.id?[
         UI.Text({text:["termux","proot","chroot"].includes(mobile)?
           "安卓 ARM64 · "+mobile+" · 首次安装从 GitHub 下载约 100 MB，校验后启动本机服务。":androidHint,style:"bodySmall"}),

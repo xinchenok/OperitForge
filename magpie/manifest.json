@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "toolpkg_id": "io.github.xinchenok.magpie",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "author": "xinchenok",
   "api_version": "2.0.1",
   "main": "main.js",

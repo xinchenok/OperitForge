@@ -4,7 +4,9 @@ const assert = require("node:assert/strict");
 const plugin = require("./main.js");
 let provider;
 const entries=[];
+const hooks={};
 global.ToolPkg = {registerAiProvider(definition) { provider = definition; },
+  registerAppLifecycleHook(r){hooks[r.event]=r.function},
   registerUiRoute(r){assert.equal(r.screen,plugin.control)},registerNavigationEntry(n){entries.push(n.surface)},
   registerCoreCommand(c){assert.equal(c.function,plugin.command)}};
 assert.equal(plugin.registerToolPkg(), true);
@@ -110,11 +112,12 @@ test("安卓安装区分 Termux 和 Linux，校验失败时禁止启动",async()
   assert.match(env.mobileInstaller("termux"),/magpie-cli-android-arm64/);
   assert.match(env.mobileInstaller("proot"),/magpie-cli-linux-arm64/);
   assert.throws(()=>env.mobileInstaller("android-system"),/PRoot/);
-  t.run=async()=>({exitCode:46});
+  t.run=async r=>({exitCode:r.command.includes("sha256sum")?46:47});
   await assert.rejects(env.installAndroid(()=>{}),/SHA-256/);
   t.info=async()=>({platform:"android",terminal:"proot",defaultProfileId:"ubuntu"});
   t.run=async r=>{
     assert.equal(r.profileId,"ubuntu");
+    if(!r.command.includes("sha256sum"))return {exitCode:47};
     assert.match(r.command,/magpie-cli-linux-arm64/);
     assert.match(r.command,/&& exec "\$HOME\/\.local\/share\/operit-magpie\/bin\/magpie" web --addr 127.0.0.1:0/);
     return {timedOut:true,sessionId:"setup"};
@@ -124,4 +127,56 @@ test("安卓安装区分 Termux 和 Linux，校验失败时禁止启动",async()
   assert.match(await env.installAndroid(()=>{}),/^http:\/\/127\.0\.0\.1:41832/);
   t.wait=async()=>({exitCode:127,output:"MAGPIE_READY\nbash: magpie: command not found\nhttp://localhost/?k=abcdef"});
   await assert.rejects(env.installAndroid(()=>{}),e=>e.message.includes("127") && e.message.includes("command not found") && !e.message.includes("abcdef"));
+});
+
+test("自启开关按设备保存，冷启动、回前台不重复启动，关闭后无操作",async()=>{
+  const values=new Map(),runs=[];
+  ToolPkg.getLocalDataDir=()=>"/local";
+  global.Tools={Files:{exists:async p=>({exists:values.has(p)}),mkdir:async p=>values.set(p,""),
+    read:async p=>({content:values.get(p)}),write:async(p,v)=>values.set(p,v)},
+    SoftwareSettings:{exec:async()=>JSON.stringify(runs.map(r=>({...r,commandRunning:true})))},
+    Net:{http:async()=>{throw new Error("offline")}},System:{terminal:{
+      info:async()=>({platform:"android",terminal:"proot",defaultProfileId:"ubuntu"}),
+      run:async r=>{runs.push(r);return {timedOut:true}}
+    }}};
+  const cmd=arg=>plugin.command({eventPayload:{args:["autostart",arg]}});
+  await hooks.application_on_create();
+  assert.equal(runs.length,0);
+  assert.equal((await cmd("on")).json.enabled,true);
+  await Promise.all([hooks.application_on_create(),hooks.application_on_foreground()]);
+  await hooks.application_on_foreground();
+  assert.equal(runs.length,1);
+  assert.match(runs[0].command,/serve$/);
+  assert.doesNotMatch(runs[0].command,/wget|curl|update/);
+  runs.length=0;
+  await cmd("off");
+  await hooks.application_on_foreground();
+  assert.equal(runs.length,0);
+});
+
+test("已升级的程序离线打开，不访问发行页，不下载，取最后一个管理链接",async()=>{
+  const vm=require("node:vm"),fs=require("node:fs");
+  const runs=[];
+  let network=0;
+  const env={exports:{},Tools:{Net:{http:async()=>{network++;throw Error()}},System:{terminal:{
+    info:async()=>({platform:"android",terminal:"proot"}),
+    run:async r=>{runs.push(r);return {timedOut:true,sessionId:"web"}},
+    screen:async()=>({commandRunning:true,content:"http://127.0.0.1:12345/?k=abcdefghijklmnop\nhttp://127.0.0.1:54321/?k=abcdefghijklmnop"})
+  }}}};
+  vm.runInNewContext(fs.readFileSync(__dirname+"/main.js","utf8"),env);
+  assert.match(await env.installAndroid(()=>{}),/:54321\//);
+  assert.equal(network,0);
+  assert.equal(runs.length,1);
+  assert.doesNotMatch(runs[0].command,/curl|wget|sha256sum/);
+});
+
+test("首次安装使用最新正式版对应架构和哈希，拒绝不完整元数据",async()=>{
+  const vm=require("node:vm"),fs=require("node:fs");
+  const asset={name:"magpie-cli-linux-arm64",digest:"sha256:"+"a".repeat(64)};
+  const env={exports:{},Tools:{Net:{http:async()=>({statusCode:200,content:JSON.stringify({tag_name:"v0.1.9999",assets:[asset]})})}}};
+  vm.runInNewContext(fs.readFileSync(__dirname+"/main.js","utf8"),env);
+  const script=env.mobileInstaller("proot",await env.latestRelease("proot"));
+  assert.match(script,/v0\.1\.9999\/magpie-cli-linux-arm64/);
+  assert.ok(script.includes("hash="+"a".repeat(64)));
+  await assert.rejects(env.latestRelease("termux"),/SHA-256/);
 });
