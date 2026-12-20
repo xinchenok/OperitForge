@@ -1,12 +1,12 @@
 {
   "schema_version": 1,
   "toolpkg_id": "io.github.xinchenok.magpie",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "author": "xinchenok",
   "api_version": "2.0.1",
   "main": "main.js",
   "display_name": {"zh":"Magpie 模型网关","en":"Magpie Gateway"},
-  "description": {"zh":"安卓 ARM64 可在 Operit Linux 终端或 Termux 中安装并启动 Magpie。支持本机、空间设备、模型切换和路由组。非官方插件。","en":"Install Magpie on ARM64 Android via Operit Linux or Termux. Select local or paired models and groups. Unofficial."},
+  "description": {"zh":"在 Operit 中安装和更新 Magpie，自动启动本机网关，切换空间设备、模型和路由组，查看剩余额度。","en":"Install and update Magpie, start the local gateway with Operit, switch devices and models, and check quotas."},
   "enabled_by_default": false,
   "subpackages": [],
   "resources": []

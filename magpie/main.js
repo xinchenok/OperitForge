@@ -536,10 +536,7 @@ function control(ctx) {
       UI.Text({text:status,style:"bodyMedium"}),
       ...(!active.node && !active.id?[
         UI.Row({fillMaxWidth:true,verticalAlignment:"center",spacing:10},[
-          UI.Column({weight:1,spacing:3},[
-            UI.Text({text:"随 Operit 启动网关",style:"titleMedium"}),
-            UI.Text({text:"仅限本机。进入前台时检查，不自动下载或更新。关闭后不停止当前服务。",style:"bodySmall"})
-          ]),
+          UI.Text({text:"随 Operit 启动网关",style:"titleMedium",weight:1}),
           UI.Switch({checked:auto,enabled:!busy,onCheckedChange:value=>task("保存自启设置…",async()=>{
             await setAuto(value);setAutomatic(value);
             setStatus(value?"已开启自启 · "+await ensureGateway():"已关闭自启");
@@ -551,8 +548,6 @@ function control(ctx) {
         ])
       ]:[]),
       ...(mobile && !active.node && !active.id?[
-        UI.Text({text:["termux","proot","chroot"].includes(mobile)?
-          "安卓 ARM64 · "+mobile+" · 首次安装从 GitHub 下载约 100 MB，校验后启动本机服务。":androidHint,style:"bodySmall"}),
         UI.Button({text:"安装或打开 Magpie",enabled:!busy,
           onClick:()=>task("正在检查终端…",async()=>{setWeb(await installAndroid(setStatus));setStatus("已安装。配置供应商后请刷新模型。");})})
       ]:[]),
@@ -566,9 +561,7 @@ function control(ctx) {
           onClick:()=>task("正在读取"+label+"…",async()=>{
             setDetail(await inspectGateway(active,i?"quota":"groups"));setStatus(active.name+" · "+label);
           })})):[])
-      ]),
-      UI.Text({text:active.node?"请求通过 Operit 空间发送给所选设备。管理页面需在该设备打开。":
-        active.id?"沿用 Operit 中已配置的网关和密钥。":"默认连接本机。启动操作会在 Operit 终端运行服务。",style:"bodySmall"})
+      ])
     ])]),
     ...(detail?[UI.Text({text:detail,style:"bodyMedium"}),UI.TextButton({text:"收起详情",onClick:()=>setDetail("")})]:[]),
     UI.Text({text:"聊天模型",style:"titleMedium"}),
@@ -579,10 +572,7 @@ function control(ctx) {
   for (const id of visible) {
     const chosen=selected===active.url+"#"+id;
     children.push(UI.Row({key:"model-"+id,fillMaxWidth:true,spacing:8,verticalAlignment:"center"},[
-      UI.Column({weight:1,spacing:2},[
-        UI.Text({text:id,style:"titleSmall"}),
-        UI.Text({text:id.startsWith("group/")?"路由组":"模型",style:"bodySmall"})
-      ]),
+      UI.Text({text:id.startsWith("group/")?"路由组 · "+id.slice(6):id,style:"titleMedium",weight:1}),
       UI.TextButton({text:chosen?"已选用":"设为聊天模型",enabled:!busy,
         onClick:()=>task("正在配置供应商…",async()=>{
           setStatus(await choose(active,id));setSelected(active.url+"#"+id);
