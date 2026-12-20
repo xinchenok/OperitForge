@@ -68,16 +68,50 @@ async function request(config, path, data) {
   return result;
 }
 
+function tokens(...values) {
+  for (const value of values) {
+    if (typeof value!=="number" && typeof value!=="string") continue;
+    const match=/^(\d+(?:\.\d+)?)\s*([km]?)$/i.exec(String(value).trim());
+    if (!match) continue;
+    const n=Number(match[1])*({k:1000,m:1000000}[match[2].toLowerCase()]||1);
+    if (Number.isInteger(n) && n>0 && n<=2147483647) return n;
+  }
+}
+
+function modelOption(row,id) {
+  const caps=row.capabilities||{}, limits=row.limit||{};
+  // 使用网关当前配置的窗口。max_context_window 是可另行调高的上限。
+  const context=tokens(row.context_window,row.context_length,row.contextTokens,row.max_input_tokens,
+    caps.context_length,caps.context_window,limits.context,row.inputTokenLimit);
+  const output=tokens(row.max_output_tokens,row.outputTokens,row.max_completion_tokens,
+    caps.max_output_tokens,limits.output,row.top_provider?.max_completion_tokens,row.outputTokenLimit);
+  const name=[row.display_name,row.name,row.magpie_label].find(s=>typeof s==="string" && s.trim());
+  const model={id,name:id.startsWith("group/")?"路由组 · "+(name||id.slice(6)):name||id,
+    capabilities:{imageInput:false,toolCall:false}};
+  if (context) model.contextTokens=context;
+  if (output) model.outputTokens=context?Math.min(context,output):output;
+  const efforts=[row.reasoning_levels,row.supported_reasoning_levels,row.efforts,caps.reasoning_effort]
+    .filter(Array.isArray).flat().map(x=>typeof x==="string"?x:x?.effort)
+    .filter(x=>typeof x==="string").map(x=>x.toLowerCase().trim());
+  const levels=efforts.filter(x=>["minimal","low","medium","high","xhigh","max"].includes(x));
+  if (levels.length || row.reasoning===false) model.efforts=[...new Set(levels)];
+  if (levels.length) model.canDisableThinking=row.canDisableThinking===true || efforts.some(x=>x==="none"||x==="off");
+  const rate=row.free===true?0:row.creditRate??row.rate;
+  if (typeof rate==="number" && Number.isFinite(rate) && rate>=0) model.creditRate=rate;
+  else if (typeof rate==="string" && /^x?\d+(\.\d+)?$/i.test(rate)) model.creditRate=Number(rate.replace(/^x/i,""));
+  return model;
+}
+
 async function listModels({eventPayload:{config}}) {
-  const {data} = await request(config, "/models");
+  const {data,has_more} = await request(config, "/models");
+  if (has_more===true) throw new Error("网关只返回了部分模型，已暂停同步。");
   if (!Array.isArray(data)) throw new Error("模型列表缺少 data 数组。");
   const seen = new Set(), models = [];
   for (const row of data) {
     const id = row && typeof row.id === "string" && row.id.trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    models.push({id, name:id.startsWith("group/") ? "路由组 · " + id.slice(6) : id,
-      capabilities:{imageInput:false, toolCall:false}});
+    models.push(modelOption(row,id));
   }
   return {models};
 }
@@ -109,9 +143,19 @@ async function sendMessage({eventPayload:p}) {
   const messages = history(p.chatHistory);
   if (!messages.length) throw new Error("未收到可发送的文本。");
   const body = {model, messages, stream:false};
-  for (const param of p.modelParameters || []) {
-    if (param && param.enabled !== false && ["temperature","top_p","max_tokens","frequency_penalty","presence_penalty"].includes(param.name)
-        && Number.isFinite(param.value)) body[param.name] = param.value;
+  for (const param of p.modelParameters || p.config.modelParameters || []) {
+    if (!param || param.isEnabled===false || param.enabled===false) continue;
+    const name=param.apiName || param.name;
+    const value=param.currentValue ?? param.value;
+    if (["max_tokens","max_completion_tokens","max_output_tokens"].includes(name)) {
+      const n=tokens(value);
+      if (n) body.max_tokens=n;
+    } else if (["temperature","top_p","frequency_penalty","presence_penalty","seed","top_k","min_p"].includes(name)) {
+      if (Number.isFinite(value)) body[name]=value;
+    } else if (name==="stop" && (typeof value==="string" || (Array.isArray(value) && value.every(s=>typeof s==="string")))) {
+      body.stop=value;
+    } else if (name==="reasoning_effort" && typeof value==="string") body.reasoning_effort=value;
+    else if (name==="response_format" && value && typeof value==="object" && !Array.isArray(value)) body.response_format=value;
   }
   const r = await request(p.config, "/chat/completions", body);
   const choice = r.choices && r.choices[0];
@@ -167,7 +211,7 @@ exports.registerToolPkg = function registerToolPkg() {
   }
   ToolPkg.registerCoreCommand({id:"magpie", name:"magpie", title,
     description:{zh:"列出空间设备、网关模型或切换聊天模型",en:"List devices and select Magpie models"},
-    usage:"/magpie [devices | list | use <model> | version | autostart <on|off|status>] [device-id]", function:command});
+    usage:"/magpie [devices | list | sync | use <model> | version | autostart <on|off|status>] [device-id]", function:command});
   return true;
 };
 
@@ -210,6 +254,19 @@ async function inventory(device) {
   return r.split(/\r?\n/).filter(x=>x.startsWith("- ") && x.includes(" | source: ")).map(x=>x.slice(2).split(" | source: ")[0]);
 }
 
+async function syncModels(device) {
+  const p=await findProfile(device);
+  if (!p) throw new Error("请先选用一个模型，创建 Magpie 供应商。");
+  const info=await core("model","provider-show",p.id);
+  const saved=typeof info==="string"?info.split(/\r?\n/).filter(s=>s.startsWith("- ")).map(s=>s.slice(2).trim()):info.models.map(m=>m.id);
+  const ids=await inventory(device);
+  const live=new Set(ids);
+  const missing=saved.filter(id=>!live.has(id));
+  if (!live.size || missing.length) throw new Error("网关列表不完整，已保留原配置。缺少："+(missing.slice(0,3).join("、")||"全部模型"));
+  await core("model","provider-model-sync",p.id);
+  return "已同步 "+live.size+" 个模型和路由组，保留手动设置。";
+}
+
 async function choose(device,model) {
   let p=await findProfile(device);
   if (!p) {
@@ -246,7 +303,11 @@ async function command({eventPayload:{args=[]}}) {
   const id=op==="use"?node:arg;
   const device=!id || id==="local"?local:(await devices()).find(d=>d.node===id);
   if (!device || !device.online) throw new Error("设备离线或不在当前空间。");
-  if (op!=="list" && op!=="use") throw new Error("用法：/magpie devices、/magpie list 或 /magpie use 模型ID [设备ID]");
+  if (op==="sync") {
+    const message=await syncModels(device);
+    return {stdout:message+"\n",json:{message}};
+  }
+  if (op!=="list" && op!=="use") throw new Error("用法：/magpie devices、/magpie list、/magpie sync 或 /magpie use 模型ID [设备ID]");
   const ids=await inventory(device);
   if (op==="list") return {stdout:device.name+" · "+ids.length+" 个模型和路由组\n"+ids.join("\n")+"\n",json:ids};
   if (!ids.includes(arg)) throw new Error("该设备没有此模型，请先使用 /magpie list 查询。");
@@ -574,6 +635,12 @@ function control(ctx) {
         ...(!active.id && (!mobile || active.node)?[UI.FilledTonalButton({text:active.node?"启动远端网关":"启动网关",enabled:!busy && active.online,
           onClick:()=>task("正在启动 Magpie…",async()=>{await launch(active,false);await refresh(active);})})]:[]),
         UI.TextButton({text:"刷新设备和模型",enabled:!busy,onClick:load}),
+        UI.FilledTonalButton({text:"同步全部模型及参数",enabled:!busy && active.online,
+          onClick:()=>task("正在同步模型参数…",async()=>{
+            const message=await syncModels(active);
+            await refresh(active);
+            setStatus(message);
+          })}),
         ...(!active.id?["路由组详情","查看额度"].map((label,i)=>UI.TextButton({text:label,enabled:!busy && active.online,
           onClick:()=>task("正在读取"+label+"…",async()=>{
             setDetail(await inspectGateway(active,i?"quota":"groups"));setStatus(active.name+" · "+label);

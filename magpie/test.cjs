@@ -16,6 +16,39 @@ const event = {eventPayload:{config:{modelId:"group/work"}, chatHistory:[
 ], modelParameters:[{name:"temperature",value:0},{name:"model",value:"bad"}]}};
 const call = name => provider[name].function(event);
 const mock = http => {global.Tools = {Net:{http}};};
+test("当前窗口优先于可升级上限，输出、名称、推理和倍率同步",async()=>{
+  mock(async()=>({statusCode:200,content:JSON.stringify({data:[
+    {id:"a",display_name:"A",context_window:1000000,max_context_window:2000000,max_output_tokens:"64000",
+      supported_reasoning_levels:[{effort:"none"},{effort:"high"}],rate:0.5},
+    {id:"group/b",context_length:"1M",capabilities:{max_output_tokens:"32K"},free:true},
+    {id:"c",context_window:-1,max_output_tokens:0}
+  ]})}));
+  const {models:[a,b,c]}=await call("listModels");
+  assert.deepEqual([a.name,a.contextTokens,a.outputTokens,a.efforts,a.canDisableThinking,a.creditRate],["A",1000000,64000,["high"],true,0.5]);
+  assert.deepEqual([b.contextTokens,b.outputTokens,b.creditRate],[1000000,32000,0]);
+  assert.ok(!("contextTokens" in c) && !("outputTokens" in c));
+});
+test("只发送 OP 已启用的模型参数，保留零值",async()=>{
+  let body;
+  mock(async o=>{body=JSON.parse(o.body);return {statusCode:200,content:'{"choices":[{"message":{"content":"ok"}}]}'}});
+  await plugin.sendMessage({eventPayload:{...event.eventPayload,modelParameters:[
+    {apiName:"temperature",currentValue:0,isEnabled:true},{apiName:"max_output_tokens",currentValue:8192,isEnabled:true},
+    {apiName:"top_p",currentValue:0.8,isEnabled:false},{apiName:"stop",currentValue:["END"],isEnabled:true}
+  ]}});
+  assert.deepEqual([body.temperature,body.max_tokens,body.top_p,body.stop],[0,8192,undefined,["END"]]);
+});
+test("网关缺少已添加的模型时不执行全量同步",async()=>{
+  const calls=[];
+  global.Tools={SoftwareSettings:{exec:async a=>{
+    calls.push(a[1]);
+    if(a[1]==="provider-list")return {providers:[{id:"p",providerTypeId:providerType(),endpoint:provider.defaultEndpoint}]};
+    if(a[1]==="provider-show")return {models:[{id:"keep"}]};
+    return [{modelId:"other"}];
+  }}};
+  function providerType(){return "toolpkg:io.github.xinchenok.magpie:magpie"}
+  await assert.rejects(plugin.command({eventPayload:{args:["sync"]}}),/keep/);
+  assert.ok(!calls.includes("provider-model-sync"));
+});
 test("原生模型设置默认免密，已有密钥配置继续可选",()=>{
   assert.deepEqual(provider.authMethods.map(m=>[m.id,m.kind]),[["local","none"],["key","api_key"]]);
 });
