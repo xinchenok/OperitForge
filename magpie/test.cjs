@@ -154,7 +154,9 @@ test("控制面板发现设备，创建供应商，切换模型，复用管理�
   function nodes(n){return [n,...n.children.flatMap(nodes)]}
   function button(label){return nodes(plugin.control(ctx)).find(n=>n.props.text===label).props.onClick}
   const net={http:async()=>({statusCode:200,content:'{"data":[{"id":"group/work"}]}'})};
-  global.Tools={Net:net,device:()=>({Net:net}),SoftwareSettings:{async exec(args){
+  ToolPkg.getLocalDataDir=()=>"/test";
+  global.Tools={Files:{exists:async p=>({exists:p.endsWith("ownedWeb.json")}),read:async()=>({content:'"test"'})},
+    Net:net,device:()=>({Net:net}),SoftwareSettings:{async exec(args){
     calls.push(args);
     if(args[0]==="link")return JSON.stringify({currentDeviceId:"a",devices:[{deviceId:"a"},{deviceId:"b",deviceName:"书房电脑",online:true}]});
     if(args[0]==="terminal")return JSON.stringify([{sessionName:"Operit Magpie Web_profile_builtin_0",sessionId:"test",commandRunning:true}]);
@@ -165,7 +167,7 @@ test("控制面板发现设备，创建供应商，切换模型，复用管理�
   await plugin.control(ctx).props.onLoad();
   await button("空间 · 书房电脑 · b")();
   await button("设为聊天模型")();
-  assert.deepEqual(calls.at(-1),["model","use","mock-provider","group/work"]);
+  assert.deepEqual(calls.find(a=>a[1]==="use"),["model","use","mock-provider","group/work"]);
   assert.equal(calls.find(a=>a[1]==="provider-create")[4],"http://127.0.0.1:3425/operit-device/b/v1");
   assert.deepEqual(calls.find(a=>a[1]==="provider-create").slice(-2),["--auth-method","local"]);
   assert.ok(!calls.some(a=>a[1]==="provider-set-key"));
