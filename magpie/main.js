@@ -1,4 +1,5 @@
 "use strict";
+const pluginVersion = "2.0.0";
 const endpoint = "http://127.0.0.1:3425/v1";
 const typeId = "toolpkg:io.github.xinchenok.magpie:magpie";
 const route = "toolpkg:io.github.xinchenok.magpie:ui:control";
@@ -1160,7 +1161,7 @@ function control(ctx) {
         ...(page==="设备" && !active.id?[UI.TextButton({text:"复制诊断",enabled:!busy,onClick:()=>task("生成诊断…",async()=>{
           const host=active.node?await deviceTools(active.node):Tools;
           const info=await host.System.terminal.info();
-          const msg=["Magpie 1.5.0",active.node?"空间设备":"本机",info.platform,info.terminal,await health(host),"模型数 "+models.length].join("\n");
+          const msg=["Magpie 插件 "+pluginVersion,active.node?"空间设备":"本机",info.platform,info.terminal,await health(host),"模型数 "+models.length].join("\n");
           await Tools.System.setClipboardText(safeDiagnostic(msg));setStatus("已复制诊断信息");
         })}),UI.TextButton({text:"连接诊断",enabled:!busy,onClick:()=>task("诊断中…",async()=>{
           const host=active.node?await deviceTools(active.node):Tools;
